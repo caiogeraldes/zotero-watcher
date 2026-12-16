@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch a BibTeX file and import new entries into Zotero
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.nix-profile/bin/zotero-watcher
+EnvironmentFile=%h/.config/zotero-watcher.env
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

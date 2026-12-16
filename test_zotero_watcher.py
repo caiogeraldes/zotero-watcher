@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""Tests for zotero-watcher using a mock Zotero Local API server."""
+
+from __future__ import annotations
+
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "zotero-watcher"
+
+
+def load_watcher():
+    loader = importlib.machinery.SourceFileLoader("zotero_watcher", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("zotero_watcher", loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["zotero_watcher"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+zw = load_watcher()
+
+
+class MockState:
+    def __init__(self) -> None:
+        self.server_id = "TESTSERVERID"
+        self.items: list[dict] = []
+        self.collections: list[dict] = []
+        self.local_enabled = True
+        self.remember = True
+        self.deny_auth = False
+        self.reject_citekeys: set[str] = set()
+        self.prompt_count = 0
+        self.keys: list[dict] = []
+        self.requests: list[tuple[str, str]] = []
+        self.next_item = 0
+        self.next_coll = 0
+        self.lock = threading.Lock()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    state: MockState = None  # type: ignore[assignment]
+
+    def log_message(self, fmt, *args):  # silence request logging
+        pass
+
+    def _send(self, code: int, obj=None, headers: dict[str, str] | None = None) -> None:
+        body = b"" if obj is None else json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Zotero-Server-ID", self.state.server_id)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _path(self) -> str:
+        return urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+
+    def _check_sid(self) -> bool:
+        sid = self.headers.get("Zotero-Server-ID")
+        if sid is None:
+            self._send(428, {"message": "Zotero-Server-ID required"})
+            return False
+        if sid != self.state.server_id:
+            self._send(412, {"message": "Zotero-Server-ID mismatch"})
+            return False
+        return True
+
+    def _check_key(self) -> bool:
+        token = self.headers.get("Zotero-Write-Token")
+        if token is not None and not (5 <= len(token) <= 32):
+            self._send(400, {"message": "Write token must be 5-32 characters in length"})
+            return False
+        key = self.headers.get("Zotero-API-Key") or self.headers.get("Authorization", "")
+        if key.lower().startswith("bearer "):
+            key = key[7:]
+        with self.state.lock:
+            for k in self.state.keys:
+                if k["key"] == key and not k["used"]:
+                    if not k["remember"]:
+                        k["used"] = True
+                    return True
+        self._send(401, {"message": "Unauthorized"}, {"WWW-Authenticate": 'Zotero-API-Key realm="Zotero Local API"'})
+        return False
+
+    def do_GET(self):  # noqa: N802
+        st = self.state
+        path = self._path()
+        st.requests.append(("GET", path))
+        if path == "/api":
+            if not st.local_enabled:
+                self._send(403, {"message": "Local API disabled"})
+            else:
+                self._send(200, {})
+            return
+        if path in ("/api/users/0/items", "/api/users/0/collections"):
+            if not st.local_enabled:
+                self._send(403, {"message": "Local API disabled"})
+                return
+            sid = self.headers.get("Zotero-Server-ID")
+            if sid is not None and sid != st.server_id:
+                self._send(412, {"message": "server id mismatch"})
+                return
+            if path.endswith("items"):
+                self._send(200, [{"key": it["key"], "version": 1, "data": it} for it in st.items])
+            else:
+                self._send(200, [{"key": c["key"], "version": 1, "data": c} for c in st.collections])
+            return
+        self._send(404, {"message": "not found"})
+
+    def do_POST(self):  # noqa: N802
+        st = self.state
+        path = self._path()
+        st.requests.append(("POST", path))
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw.decode() or "{}")
+        except Exception:
+            self._send(400, {"message": "bad json"})
+            return
+
+        if path == "/api/local/authorize":
+            if not self._check_sid():
+                return
+            if st.deny_auth:
+                self._send(403, {"denied": True})
+                return
+            with st.lock:
+                st.prompt_count += 1
+                key = f"key{st.prompt_count:032d}"
+                remember = st.remember
+                st.keys.append({"key": key, "remember": remember, "used": False})
+            self._send(200, {"key": key, "remember": remember})
+            return
+
+        if path == "/api/users/0/items":
+            if not self._check_sid() or not self._check_key():
+                return
+            if not isinstance(body, list):
+                self._send(400, {"message": "expected array"})
+                return
+            successful = {}
+            failed = {}
+            for i, item in enumerate(body):
+                ck = item.get("citationKey")
+                if ck and (ck in st.reject_citekeys or any(ord(c) > 127 for c in str(ck))):
+                    failed[str(i)] = {"key": "", "code": 400, "message": "Invalid citation key"}
+                    continue
+                with st.lock:
+                    st.next_item += 1
+                    ikey = f"ITEM{st.next_item:05d}"
+                    d = dict(item)
+                    d["key"] = ikey
+                    st.items.append(d)
+                successful[str(i)] = {"key": ikey, "version": 1}
+            self._send(200, {"successful": successful, "unchanged": {}, "failed": failed})
+            return
+
+        if path == "/api/users/0/collections":
+            if not self._check_sid() or not self._check_key():
+                return
+            successful = {}
+            failed = {}
+            for i, item in enumerate(body):
+                with st.lock:
+                    st.next_coll += 1
+                    ckey = f"COLL{st.next_coll:04d}"
+                    d = dict(item)
+                    d["key"] = ckey
+                    st.collections.append(d)
+                successful[str(i)] = {"key": ckey, "version": 1}
+            self._send(200, {"successful": successful, "unchanged": {}, "failed": failed})
+            return
+
+        self._send(404, {"message": "not found"})
+
+
+class MockServer:
+    def __init__(self, state: MockState):
+        self.state = state
+
+        class H(Handler):
+            pass
+
+        H.state = state
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+FIXTURE_BIB = r"""
+@string{cup = {Cambridge University Press}}
+
+@collection{parent2020,
+  editor        = {Doe, Jane and van der Berg, Jan},
+  date          = {2020},
+  title         = {Collected Works},
+  publisher     = cup,
+  location      = {Cambridge},
+  ids           = {parentAlias},
+}
+@incollection{child2021,
+  author        = {Smith, John and {World Health Organization}},
+  title         = {A {Title} with \'Ecole \& more},
+  crossref      = {parentAlias},
+  pages         = {1--10},
+  keywords      = {tag1, tag2},
+}
+@article{art2022,
+  author        = {Plato},
+  journal       = {Journal of Tests},
+  year          = {2022},
+  month         = mar,
+  volume        = {3},
+  number        = {2},
+  pages         = {5--9},
+  doi           = {https://doi.org/10.1234/ABC},
+  url           = {example.org/paper},
+  file          = {local.pdf},
+}
+@software{soft2023,
+  author        = {Doe, Jane},
+  title         = {My Tool},
+  date          = {2023-05},
+  version       = {1.2.3},
+  publisher     = {Zenodo},
+}
+"""
+
+
+class TestParsingAndMapping(unittest.TestCase):
+    def test_fixture_parse_and_map(self):
+        pairs, warnings = zw.items_from_bib(FIXTURE_BIB)
+        self.assertEqual(warnings, [])
+        by_key = {e.key: it for e, it in pairs}
+        self.assertEqual(set(by_key), {"parent2020", "child2021", "art2022", "soft2023"})
+
+        child = by_key["child2021"]
+        self.assertEqual(child["itemType"], "bookSection")
+        self.assertEqual(child["bookTitle"], "Collected Works")
+        self.assertEqual(child["publisher"], "Cambridge University Press")
+        self.assertEqual(child["place"], "Cambridge")
+        self.assertEqual(child["date"], "2020")
+        self.assertEqual(child["pages"], "1–10")
+        self.assertEqual(child["citationKey"], "child2021")
+        self.assertEqual(child["title"], "A Title with École & more")
+        self.assertEqual([t["tag"] for t in child["tags"]], ["tag1", "tag2"])
+        authors = [c for c in child["creators"] if c["creatorType"] == "author"]
+        editors = [c for c in child["creators"] if c["creatorType"] == "editor"]
+        self.assertEqual(
+            authors,
+            [
+                {"creatorType": "author", "firstName": "John", "lastName": "Smith"},
+                {"creatorType": "author", "name": "World Health Organization"},
+            ],
+        )
+        self.assertEqual(
+            editors,
+            [
+                {"creatorType": "editor", "firstName": "Jane", "lastName": "Doe"},
+                {"creatorType": "editor", "firstName": "Jan", "lastName": "van der Berg"},
+            ],
+        )
+
+        art = by_key["art2022"]
+        self.assertEqual(art["itemType"], "journalArticle")
+        self.assertEqual(art["publicationTitle"], "Journal of Tests")
+        self.assertEqual(art["date"], "2022-03")
+        self.assertEqual(art["issue"], "2")
+        self.assertEqual(art["pages"], "5–9")
+        self.assertEqual(art["DOI"], "10.1234/ABC")
+        self.assertEqual(art["url"], "https://example.org/paper")
+        self.assertNotIn("file", art)
+        self.assertEqual(art["creators"], [{"creatorType": "author", "name": "Plato"}])
+
+        soft = by_key["soft2023"]
+        self.assertEqual(soft["itemType"], "computerProgram")
+        self.assertEqual(soft["company"], "Zenodo")
+        self.assertEqual(soft["versionNumber"], "1.2.3")
+        self.assertEqual(soft["creators"], [{"creatorType": "programmer", "firstName": "Jane", "lastName": "Doe"}])
+
+    def test_real_bib_validates(self):
+        real_path = os.environ.get("ZOTERO_WATCHER_TEST_BIB", "").strip()
+        if not real_path or not Path(real_path).exists():
+            self.skipTest("set ZOTERO_WATCHER_TEST_BIB to a .bib file to run this test")
+        pairs, warnings = zw.items_from_bib(Path(real_path).read_text(encoding="utf-8"))
+        self.assertGreater(len(pairs), 10)
+        for e, it in pairs:
+            allowed_fields, allowed_creators = zw.SCHEMA[it["itemType"]]
+            for k in it:
+                if k in ("itemType", "creators", "tags"):
+                    continue
+                self.assertIn(k, allowed_fields, f"{e.key}: bad field {k} for {it['itemType']}")
+            for c in it.get("creators", []):
+                self.assertIn(c["creatorType"], allowed_creators, f"{e.key}: bad creator type")
+            self.assertTrue(it.get("title"), f"{e.key}: empty title")
+            for k, v in it.items():
+                if isinstance(v, str):
+                    self.assertNotIn("\\", v, f"{e.key}.{k} retains backslash: {v!r}")
+                    self.assertNotIn("{", v, f"{e.key}.{k} retains brace: {v!r}")
+        # crossref via ids alias (specific to the author's bibliography when set)
+        nuen = next((it for e, it in pairs if e.key == "Nünlist2015"), None)
+        if nuen is not None:
+            self.assertEqual(nuen["bookTitle"], "Homer’s Iliad. The Basel Commentary. Prolegomena")
+            self.assertEqual(nuen["date"], "2015")
+
+
+class TestSync(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self.tmp.name)
+        self.state_path = self.tmpdir / "state.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_client(self, state):
+        client = zw.ZoteroClient(state)
+        return client
+
+    def test_add_dedupe_by_state_and_library(self):
+        st = MockState()
+        st.items = [
+            {"key": "OLD1", "itemType": "book", "citationKey": "a2", "title": "Old"},
+            {"key": "OLD2", "itemType": "book", "DOI": "10.9999/dup", "title": "Dup"},
+        ]
+        bib = """
+@book{a1, title = {New One}, author = {Author, One}}
+@book{a2, title = {Already there}, author = {Author, Two}}
+@book{a3, title = {Matches DOI}, doi = {10.9999/DUP}}
+"""
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state)
+            self.assertEqual(res.entries, 3)
+            self.assertEqual(res.added, 1)
+            self.assertEqual(res.present, 1)
+            self.assertEqual(res.skipped_doi, 1)
+            self.assertEqual(len(st.items), 3)
+            added = [it for it in st.items if it.get("citationKey") == "a1"]
+            self.assertEqual(len(added), 1)
+            self.assertEqual(added[0]["itemType"], "book")
+            self.assertEqual(st.prompt_count, 1)
+            # state persisted
+            data = json.loads(self.state_path.read_text())
+            self.assertIn("a1", data["imported"])
+            self.assertIn("a2", data["imported"])
+            self.assertIn("a3", data["imported"])
+
+            # second sync: nothing new, no extra prompts
+            res2 = zw.sync_bib(bib, client, state)
+            self.assertEqual(res2.added, 0)
+            self.assertEqual(len(st.items), 3)
+            self.assertEqual(st.prompt_count, 1)
+
+    def test_stale_remembered_key_reauthorizes(self):
+        st = MockState()
+        st.remember = True
+        bib = "@book{k1, title = {Book}, author = {A, B}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            state.data["api_key"] = "stale-key-not-known-to-server"
+            state.data["remember"] = True
+            state.save()
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state)
+            self.assertEqual(res.added, 1)
+            self.assertEqual(st.prompt_count, 1)
+            self.assertEqual(len(st.items), 1)
+            # the newly remembered key was saved
+            saved = json.loads(self.state_path.read_text())
+            self.assertTrue(saved["remember"])
+            self.assertEqual(saved["api_key"], st.keys[0]["key"])
+
+    def test_single_use_key_with_collection(self):
+        st = MockState()
+        st.remember = False
+        bib = "@book{s1, title = {Single}, author = {A, B}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state, collection="Nova")
+            self.assertEqual(res.added, 1)
+            self.assertEqual(len(st.items), 1)
+            self.assertEqual(len(st.collections), 1)
+            self.assertEqual(st.collections[0]["name"], "Nova")
+            self.assertEqual(st.items[0]["collections"], [st.collections[0]["key"]])
+            # collection + item write each needed a single-use key
+            self.assertEqual(st.prompt_count, 2)
+            saved = json.loads(self.state_path.read_text())
+            self.assertFalse(saved.get("remember"))
+            self.assertNotIn("api_key", saved)
+            # reusing the existing collection on a later sync does not recreate it
+            bib2 = bib + "@book{s2, title = {Second}, author = {C, D}}\n"
+            res2 = zw.sync_bib(bib2, client, state, collection="Nova")
+            self.assertEqual(res2.added, 1)
+            self.assertEqual(len(st.collections), 1)
+            self.assertEqual(st.items[1]["collections"], [st.collections[0]["key"]])
+
+    def test_citationkey_fallback_and_extra_dedupe(self):
+        st = MockState()
+        bib = "@book{Acu\xf1a2009, title = {Texto}, author = {Acu\xf1a, Ana}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state)
+            self.assertEqual(res.added, 1)
+            self.assertEqual(res.failed, 0)
+            self.assertEqual(len(st.items), 1)
+            item = st.items[0]
+            self.assertNotIn("citationKey", item)
+            self.assertEqual(item["extra"], "Citation Key: Acu\u00f1a2009")
+            # fresh state: dedupe recognizes the key stored in Extra
+            state_path2 = self.tmpdir / "state2.json"
+            state2 = zw.State(state_path2)
+            client2 = zw.ZoteroClient(state2, base_url=srv.base_url)
+            res2 = zw.sync_bib(bib, client2, state2)
+            self.assertEqual(res2.added, 0)
+            self.assertEqual(res2.present, 1)
+            self.assertEqual(len(st.items), 1)
+
+    def test_local_api_disabled(self):
+        st = MockState()
+        st.local_enabled = False
+        bib = "@book{x1, title = {X}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            with self.assertRaises(zw.LocalApiDisabled) as cm:
+                zw.sync_bib(bib, client, state)
+            self.assertIn("Allow other applications", str(cm.exception))
+
+    def test_auth_denied(self):
+        st = MockState()
+        st.deny_auth = True
+        bib = "@book{x1, title = {X}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            with self.assertRaises(zw.AuthDenied):
+                zw.sync_bib(bib, client, state)
+            self.assertEqual(st.items, [])
+
+    def test_dry_run_makes_no_writes(self):
+        st = MockState()
+        bib = "@book{d1, title = {Dry}, author = {A, B}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state, dry_run=True)
+            self.assertEqual(res.added, 0)
+            self.assertEqual(st.items, [])
+            self.assertEqual(st.prompt_count, 0)
+            self.assertFalse(any(m == "POST" for m, _ in st.requests if _ == "/api/users/0/items"))
+            self.assertFalse(self.state_path.exists())
+
+    def test_attachment_creation_and_tags(self):
+        st = MockState()
+        root = self.tmpdir / "docs"
+        (root / "sub").mkdir(parents=True)
+        pdf = root / "sub" / "paper.pdf"
+        pdf.write_bytes(b"%PDF-1.4\n")
+        other = self.tmpdir / "abs.epub"
+        other.write_bytes(b"EPUB")
+        bib = f"""
+@book{{a1,
+  title = {{With file}},
+  author = {{Doe, Jane}},
+  keywords = {{alpha, beta; gamma}},
+  file = {{sub/paper.pdf}},
+}}
+@book{{a2,
+  title = {{Absolute file}},
+  file = {{{other}}},
+}}
+"""
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state, attachments_root=root)
+            self.assertEqual(res.added, 2)
+            self.assertEqual(res.attachments, 2)
+            self.assertEqual(res.attachments_failed, 0)
+            self.assertEqual(res.attachments_missing, 0)
+
+            regular = {it["citationKey"]: it for it in st.items if it["itemType"] != "attachment"}
+            atts = [it for it in st.items if it["itemType"] == "attachment"]
+            self.assertEqual(len(atts), 2)
+
+            self.assertEqual(
+                [t["tag"] for t in regular["a1"]["tags"]], ["alpha", "beta", "gamma"]
+            )
+            att1 = next(a for a in atts if a["parentItem"] == regular["a1"]["key"])
+            self.assertEqual(att1["linkMode"], "linked_file")
+            self.assertEqual(att1["path"], str(pdf.resolve()))
+            self.assertEqual(att1["contentType"], "application/pdf")
+            self.assertEqual(att1["title"], "paper.pdf")
+            # key order sent to Zotero must have linkMode before path
+            self.assertLess(list(att1).index("linkMode"), list(att1).index("path"))
+
+            att2 = next(a for a in atts if a["parentItem"] == regular["a2"]["key"])
+            self.assertEqual(att2["path"], str(other.resolve()))
+            self.assertEqual(att2["contentType"], "application/epub+zip")
+
+            saved = json.loads(self.state_path.read_text())
+            self.assertEqual(len(saved["imported"]["a1"]["attachments"]), 1)
+            self.assertEqual(len(saved["imported"]["a2"]["attachments"]), 1)
+
+            # second sync adds nothing and creates no duplicate attachments
+            res2 = zw.sync_bib(bib, client, state, attachments_root=root)
+            self.assertEqual(res2.added, 0)
+            self.assertEqual(res2.attachments, 0)
+            self.assertEqual(len([it for it in st.items if it["itemType"] == "attachment"]), 2)
+
+    def test_attachment_missing_file_and_disabled(self):
+        st = MockState()
+        bib = "@book{m1, title = {Missing file}, file = {nope.pdf}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state, attachments_root=self.tmpdir)
+            self.assertEqual(res.added, 1)
+            self.assertEqual(res.attachments, 0)
+            self.assertEqual(res.attachments_missing, 1)
+            self.assertEqual(
+                [it for it in st.items if it["itemType"] == "attachment"], []
+            )
+
+        st2 = MockState()
+        root2 = self.tmpdir / "docs2"
+        root2.mkdir()
+        (root2 / "f.pdf").write_bytes(b"%PDF")
+        bib2 = "@book{m2, title = {Existing file}, file = {f.pdf}}\n"
+        with MockServer(st2) as srv:
+            state2 = zw.State(self.tmpdir / "state2.json")
+            client2 = zw.ZoteroClient(state2, base_url=srv.base_url)
+            res2 = zw.sync_bib(
+                bib2, client2, state2, attachments_root=root2, link_files=False
+            )
+            self.assertEqual(res2.added, 1)
+            self.assertEqual(res2.attachments, 0)
+            self.assertEqual(
+                [it for it in st2.items if it["itemType"] == "attachment"], []
+            )
+
+    def test_file_field_parsing(self):
+        self.assertEqual(
+            zw.parse_file_field("Full Text:sub/paper.pdf:application/pdf;other.epub"),
+            [
+                ("Full Text", "sub/paper.pdf", "application/pdf"),
+                ("", "other.epub", ""),
+            ],
+        )
+        self.assertEqual(zw.parse_file_field("just/a/path.pdf"), [("", "just/a/path.pdf", "")])
+        self.assertEqual(zw.parse_file_field(""), [])
+
+    def test_watch_mode(self):
+        st = MockState()
+        bib_path = self.tmpdir / "watch.bib"
+        bib_path.write_text("@book{w1, title = {First}, author = {A, B}}\n", encoding="utf-8")
+        with MockServer(st) as srv:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    str(bib_path),
+                    "--base-url",
+                    srv.base_url,
+                    "--state-file",
+                    str(self.state_path),
+                    "--interval",
+                    "0.1",
+                    "--retry-interval",
+                    "0.3",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.time() + 8
+                while time.time() < deadline and len(st.items) < 1:
+                    time.sleep(0.1)
+                self.assertEqual(len(st.items), 1, "watcher did not import initial entry")
+                # touch the file with a new entry
+                with bib_path.open("a", encoding="utf-8") as fh:
+                    fh.write("@book{w2, title = {Second}, author = {C, D}}\n")
+                deadline = time.time() + 8
+                while time.time() < deadline and len(st.items) < 2:
+                    time.sleep(0.1)
+                self.assertEqual(len(st.items), 2, "watcher did not pick up appended entry")
+                # no duplicate import of the unchanged file
+                time.sleep(0.5)
+                self.assertEqual(len(st.items), 2)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+        self.assertIn(proc.returncode, (0, -15, 143))
+
+
+class TestConfig(unittest.TestCase):
+    ENV_KEYS = (
+        "ZOTERO_WATCHER_BIB",
+        "ZOTERO_WATCHER_ATTACHMENTS_ROOT",
+        "ZOTERO_WATCHER_COLLECTION",
+        "ZOTERO_WATCHER_STATE_FILE",
+        "ZOTERO_WATCHER_BASE_URL",
+    )
+
+    def setUp(self):
+        self.saved = {k: os.environ.get(k) for k in self.ENV_KEYS}
+        for k in self.ENV_KEYS:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_env_defaults_and_cli_precedence(self):
+        self.assertIsNone(zw.parse_args([]).file)
+        self.assertIsNone(zw.parse_args([]).attachments_root)
+        os.environ["ZOTERO_WATCHER_BIB"] = "/tmp/bib.bib"
+        os.environ["ZOTERO_WATCHER_ATTACHMENTS_ROOT"] = "/tmp/docs"
+        os.environ["ZOTERO_WATCHER_COLLECTION"] = "Papers"
+        os.environ["ZOTERO_WATCHER_STATE_FILE"] = "/tmp/state.json"
+        os.environ["ZOTERO_WATCHER_BASE_URL"] = "http://127.0.0.1:9999"
+        args = zw.parse_args([])
+        self.assertEqual(args.file, "/tmp/bib.bib")
+        self.assertEqual(args.attachments_root, "/tmp/docs")
+        self.assertEqual(args.collection, "Papers")
+        self.assertEqual(args.state_file, "/tmp/state.json")
+        self.assertEqual(args.base_url, "http://127.0.0.1:9999")
+        # CLI overrides env
+        args = zw.parse_args(
+            ["/other/bib.bib", "--attachments-root", "/other/docs", "--collection", "X"]
+        )
+        self.assertEqual(args.file, "/other/bib.bib")
+        self.assertEqual(args.attachments_root, "/other/docs")
+        self.assertEqual(args.collection, "X")
+
+    def test_missing_bib_exits_with_error(self):
+        self.assertEqual(zw.main(["--once", "--dry-run"]), 2)
+
+    def test_relative_attachment_without_root_is_missing(self):
+        entries, _ = zw.parse_bib("@book{k, title = {T}, file = {sub/a.pdf}}")
+        atts, missing = zw.resolve_attachments(entries[0], None)
+        self.assertEqual(atts, [])
+        self.assertEqual(missing, 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

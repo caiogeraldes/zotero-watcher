@@ -1,0 +1,2126 @@
+#!/usr/bin/env python3
+"""zotero-watcher — watch a BibTeX/BibLaTeX file and import new entries into Zotero.
+
+Requires Zotero 10+ running with its Local API enabled
+(Settings → Advanced → "Allow other applications on this computer to communicate
+with Zotero").  Reads are unauthenticated; writes ask Zotero for a local API key
+(the first write shows an "Allow / Always Allow / Deny" dialog in Zotero).
+
+Usage:
+    zotero-watcher [FILE] [options]
+
+Configuration is deliberately not baked into the script: the bibliography path
+and the attachment root (prefix for relative `file` paths) come from CLI options
+or the environment (ZOTERO_WATCHER_BIB, ZOTERO_WATCHER_ATTACHMENTS_ROOT,
+ZOTERO_WATCHER_COLLECTION, ZOTERO_WATCHER_STATE_FILE, ZOTERO_WATCHER_BASE_URL).
+CLI options take precedence over environment variables.
+
+Only the Python standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import os
+import re
+import signal
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+APP_NAME = "zotero-watcher"
+DEFAULT_BASE_URL = "http://127.0.0.1:23119"
+ENV_BIB = "ZOTERO_WATCHER_BIB"
+ENV_ATTACHMENTS_ROOT = "ZOTERO_WATCHER_ATTACHMENTS_ROOT"
+ENV_COLLECTION = "ZOTERO_WATCHER_COLLECTION"
+ENV_STATE_FILE = "ZOTERO_WATCHER_STATE_FILE"
+ENV_BASE_URL = "ZOTERO_WATCHER_BASE_URL"
+STATE_VERSION = 1
+
+log = logging.getLogger("zotero-watcher")
+
+# ---------------------------------------------------------------------------
+# Zotero schema (item types we produce: allowed fields + creator types)
+# Copied from the Zotero 10 schema (schema version 46); used to drop fields
+# that a given item type does not support, so writes are not rejected.
+# ---------------------------------------------------------------------------
+SCHEMA: dict[str, tuple[set[str], set[str]]] = {
+    "book": (
+        "DOI ISBN ISSN abstractNote accessDate archive archiveLocation callNumber citationKey date edition extra format language libraryCatalog numPages numberOfVolumes originalDate originalPlace originalPublisher place publisher rights series seriesNumber shortTitle title url volume".split(),
+        "author contributor editor translator seriesEditor".split(),
+    ),
+    "bookSection": (
+        "DOI ISBN ISSN abstractNote accessDate archive archiveLocation bookTitle callNumber citationKey date edition extra format language libraryCatalog numberOfVolumes originalDate originalPlace originalPublisher pages place publisher rights series seriesNumber shortTitle title url volume".split(),
+        "author contributor editor bookAuthor translator seriesEditor".split(),
+    ),
+    "journalArticle": (
+        "DOI ISSN PMCID PMID abstractNote accessDate archive archiveLocation callNumber citationKey date extra issue journalAbbreviation language libraryCatalog pages partNumber partTitle place publicationTitle publisher rights section series seriesText seriesTitle shortTitle title url volume".split(),
+        "author contributor editor translator reviewedAuthor".split(),
+    ),
+    "conferencePaper": (
+        "DOI ISBN ISSN abstractNote accessDate archive archiveLocation callNumber citationKey conferenceName date eventPlace extra issue language libraryCatalog numberOfVolumes pages place proceedingsTitle publisher rights series seriesNumber shortTitle title url volume".split(),
+        "author contributor editor translator seriesEditor".split(),
+    ),
+    "thesis": (
+        "DOI ISBN ISSN abstractNote accessDate archive archiveLocation callNumber citationKey date extra language libraryCatalog numPages place rights series seriesNumber shortTitle thesisType title university url".split(),
+        "author contributor".split(),
+    ),
+    "webpage": (
+        "DOI abstractNote accessDate citationKey date extra language place publisher rights shortTitle title url websiteTitle websiteType".split(),
+        "author contributor translator".split(),
+    ),
+    "manuscript": (
+        "DOI abstractNote accessDate archive archiveLocation callNumber citationKey date extra institution language libraryCatalog manuscriptType numPages number place rights shortTitle title url".split(),
+        "author contributor translator".split(),
+    ),
+    "report": (
+        "DOI ISBN ISSN abstractNote accessDate archive archiveLocation callNumber citationKey date extra institution language libraryCatalog pages place reportNumber reportType rights seriesNumber seriesTitle shortTitle title url".split(),
+        "author editor contributor translator seriesEditor".split(),
+    ),
+    "document": (
+        "DOI abstractNote accessDate archive archiveLocation callNumber citationKey date extra language libraryCatalog place publisher rights shortTitle title type url".split(),
+        "author contributor editor translator reviewedAuthor".split(),
+    ),
+    "computerProgram": (
+        "DOI ISBN abstractNote accessDate archive archiveLocation callNumber citationKey company date extra libraryCatalog place programmingLanguage rights seriesTitle shortTitle system title url versionNumber".split(),
+        "programmer contributor".split(),
+    ),
+    "dataset": (
+        "DOI abstractNote accessDate archive archiveLocation callNumber citationKey date extra format identifier language libraryCatalog repository repositoryLocation rights shortTitle title type url versionNumber".split(),
+        "author contributor".split(),
+    ),
+    "preprint": (
+        "DOI abstractNote accessDate archive archiveID archiveLocation callNumber citationKey date extra genre language libraryCatalog place repository rights series seriesNumber shortTitle title url".split(),
+        "author contributor editor translator reviewedAuthor".split(),
+    ),
+    "standard": (
+        "DOI ISBN abstractNote accessDate archive archiveLocation callNumber citationKey committee date edition extra language libraryCatalog numPages number organization partNumber partTitle place publisher rights shortTitle status title type url versionNumber".split(),
+        "author editor contributor".split(),
+    ),
+    "encyclopediaArticle": (
+        "DOI ISBN abstractNote accessDate archive archiveLocation callNumber citationKey date edition encyclopediaTitle extra language libraryCatalog numberOfVolumes pages place publisher rights series seriesNumber shortTitle title url volume".split(),
+        "author contributor editor translator seriesEditor".split(),
+    ),
+}
+
+# BibLaTeX entry type -> Zotero item type
+TYPE_MAP: dict[str, str] = {
+    "article": "journalArticle",
+    "review": "journalArticle",
+    "book": "book",
+    "mvbook": "book",
+    "booklet": "book",
+    "collection": "book",
+    "mvcollection": "book",
+    "proceedings": "book",
+    "mvproceedings": "book",
+    "reference": "book",
+    "mvreference": "book",
+    "manual": "book",
+    "dictionary": "book",
+    "inbook": "bookSection",
+    "incollection": "bookSection",
+    "suppbook": "bookSection",
+    "suppcollection": "bookSection",
+    "inproceedings": "conferencePaper",
+    "conference": "conferencePaper",
+    "thesis": "thesis",
+    "phdthesis": "thesis",
+    "mastersthesis": "thesis",
+    "online": "webpage",
+    "electronic": "webpage",
+    "www": "webpage",
+    "misc": "document",
+    "unpublished": "manuscript",
+    "report": "report",
+    "techreport": "report",
+    "software": "computerProgram",
+    "dataset": "dataset",
+    "preprint": "preprint",
+    "standard": "standard",
+    "inreference": "encyclopediaArticle",
+}
+
+
+# ---------------------------------------------------------------------------
+# LaTeX → plain text cleanup
+# ---------------------------------------------------------------------------
+_ACCENT_MARKS = {
+    "'": "\u0301",  # acute
+    "`": "\u0300",  # grave
+    '"': "\u0308",  # diaeresis
+    "^": "\u0302",  # circumflex
+    "~": "\u0303",  # tilde
+    "=": "\u0304",  # macron
+    ".": "\u0307",  # dot above
+    "u": "\u0306",  # breve
+    "v": "\u030c",  # caron
+    "H": "\u030b",  # double acute
+    "c": "\u0327",  # cedilla
+    "k": "\u0328",  # ogonek
+    "r": "\u030a",  # ring above
+    "d": "\u0323",  # dot below
+    "b": "\u0331",  # macron below
+    "t": "\u0361",  # tie (roughly)
+}
+_SYMBOL_ACCENTS = set("'`\"^~=.")
+_SPECIAL_LETTERS = {
+    "ss": "ß",
+    "SS": "ẞ",
+    "ae": "æ",
+    "AE": "Æ",
+    "oe": "œ",
+    "OE": "Œ",
+    "o": "ø",
+    "O": "Ø",
+    "l": "ł",
+    "L": "Ł",
+    "i": "i",
+    "j": "j",
+    "aa": "å",
+    "AA": "Å",
+    "ng": "ŋ",
+    "NG": "Ŋ",
+    "dh": "ð",
+    "DH": "Ð",
+    "th": "þ",
+    "TH": "Þ",
+    "dj": "đ",
+    "DJ": "Đ",
+}
+_TEXT_SYMBOLS = {
+    "ldots": "…",
+    "dots": "…",
+    "hyphen": "-",
+    "textendash": "–",
+    "textemdash": "—",
+    "textquotedblleft": "“",
+    "textquotedblright": "”",
+    "textquoteleft": "‘",
+    "textquoteright": "’",
+    "textbackslash": "\\",
+    "textasciitilde": "~",
+    "textasciicircum": "^",
+    "textunderscore": "_",
+    "textbar": "|",
+    "textless": "<",
+    "textgreater": ">",
+    "textdegree": "°",
+    "textbullet": "•",
+    "textperiodcentered": "·",
+    "textellipsis": "…",
+    "copyright": "©",
+    "textregistered": "®",
+    "texttrademark": "™",
+    "pounds": "£",
+    "textsterling": "£",
+    "euro": "€",
+    "texteuro": "€",
+    "S": "§",
+    "P": "¶",
+    "LaTeX": "LaTeX",
+    "TeX": "TeX",
+}
+_DROP_CMD_WITH_ARG = {"emoji"}
+_PUA_LBRACE = "\ue000"
+_PUA_RBRACE = "\ue001"
+
+
+def _take_group(s: str, i: int) -> tuple[str, int]:
+    """s[i] == '{' → return (inner content, index after matching '}')."""
+    depth = 0
+    j = i
+    n = len(s)
+    while j < n:
+        c = s[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return s[i + 1 : j], j + 1
+        j += 1
+    return s[i + 1 :], n
+
+
+def clean_latex(s: str) -> str:
+    """Convert common LaTeX markup/accent commands to readable Unicode text."""
+    if not s:
+        return ""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            if i + 1 >= n:
+                i += 1
+                continue
+            nxt = s[i + 1]
+            if nxt == "\\":  # line break
+                out.append(" ")
+                i += 2
+                continue
+            if nxt in "&%$#_":
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt in "{}":
+                out.append(_PUA_LBRACE if nxt == "{" else _PUA_RBRACE)
+                i += 2
+                continue
+            if nxt in " \t\n":
+                out.append(" ")
+                i += 2
+                continue
+            if nxt in _SYMBOL_ACCENTS:
+                i += 2
+                while i < n and s[i] in " \t":
+                    i += 1
+                if i < n and s[i] == "{":
+                    arg, i = _take_group(s, i)
+                    base = clean_latex(arg)
+                elif i < n:
+                    base = s[i]
+                    i += 1
+                else:
+                    base = ""
+                base = base.strip()
+                if base:
+                    out.append(unicodedata.normalize("NFC", base[0] + _ACCENT_MARKS[nxt]) + base[1:])
+                continue
+            if nxt.isalpha():
+                j = i + 1
+                while j < n and s[j].isalpha():
+                    j += 1
+                name = s[i + 1 : j]
+                if j < n and s[j] == "*":
+                    j += 1
+                # single-letter accent command (\v{s}, \c{c}, \u{a}, ...)
+                if len(name) == 1 and name in _ACCENT_MARKS and not (j < n and s[j].isalpha()):
+                    mark = _ACCENT_MARKS[name]
+                    i = j
+                    while i < n and s[i] in " \t":
+                        i += 1
+                    if i < n and s[i] == "{":
+                        arg, i = _take_group(s, i)
+                        base = clean_latex(arg)
+                    elif i < n:
+                        base = s[i]
+                        i += 1
+                    else:
+                        base = ""
+                    base = base.strip()
+                    if base:
+                        out.append(unicodedata.normalize("NFC", base[0] + mark) + base[1:])
+                    continue
+                if name in _SPECIAL_LETTERS:
+                    out.append(_SPECIAL_LETTERS[name])
+                    i = j
+                    continue
+                if name in _TEXT_SYMBOLS:
+                    out.append(_TEXT_SYMBOLS[name])
+                    i = j
+                    continue
+                if name in _DROP_CMD_WITH_ARG:
+                    k = j
+                    while k < n and s[k] in " \t":
+                        k += 1
+                    if k < n and s[k] == "{":
+                        _, k = _take_group(s, k)
+                    i = k
+                    continue
+                # formatting or unknown command: drop the command, keep its argument text
+                i = j
+                continue
+            if nxt in ",;:":
+                out.append(" ")
+                i += 2
+                continue
+            # \- (discretionary hyphen), \!, \/ etc.: drop
+            i += 2
+            continue
+        if c in "{}":
+            i += 1
+            continue
+        if c == "~":
+            out.append(" ")
+            i += 1
+            continue
+        if c == "$":
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    res = "".join(out)
+    res = res.replace("---", "—").replace("--", "–")
+    res = res.replace("``", "“").replace("''", "”")
+    res = res.replace(_PUA_LBRACE, "{").replace(_PUA_RBRACE, "}")
+    res = re.sub(r"\s+", " ", res).strip()
+    try:
+        res = unicodedata.normalize("NFC", res)
+    except Exception:
+        pass
+    return res
+
+
+def clean_url(s: str) -> str:
+    """Lighter cleanup for URLs (do not turn ~ into a space)."""
+    if not s:
+        return ""
+    s = s.strip().strip("{}").strip()
+    s = re.sub(r"\\([_&%#~$])", r"\1", s)
+    s = s.replace("\\url", "").replace("\\href", "")
+    s = s.replace("{", "").replace("}", "").strip()
+    if not s:
+        return ""
+    if s.startswith("//"):
+        s = "https:" + s
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", s) and "." in s and " " not in s:
+        s = "https://" + s
+    return s
+
+
+def normalize_doi(s: str) -> str:
+    if not s:
+        return ""
+    s = clean_latex(s).strip()
+    s = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", s, flags=re.I)
+    return s.strip()
+
+
+# ---------------------------------------------------------------------------
+# BibTeX / BibLaTeX parser
+# ---------------------------------------------------------------------------
+@dataclass
+class BibEntry:
+    type: str
+    key: str
+    fields: dict[str, str]
+
+
+class BibParseError(Exception):
+    pass
+
+
+class BibParser:
+    """Small tolerant BibTeX parser.
+
+    Supports @string macros (expanded), @comment, @preamble, brace/quote/bare
+    values, `#` concatenation and nested braces.  Comments (%) outside entries
+    are simply skipped as text between entries.
+    """
+
+    def __init__(self, text: str):
+        self.s = text
+        self.n = len(text)
+        self.strings: dict[str, str] = {}
+        self.entries: list[BibEntry] = []
+        self.warnings: list[str] = []
+        self._seen_keys: set[str] = set()
+
+    # -- low level readers ------------------------------------------------
+    def _read_braced(self, i: int) -> tuple[str, int]:
+        depth = 0
+        j = i
+        s = self.s
+        n = self.n
+        while j < n:
+            c = s[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[i + 1 : j], j + 1
+            j += 1
+        raise BibParseError("unterminated '{'")
+
+    def _read_quoted(self, i: int) -> tuple[str, int]:
+        j = i + 1
+        depth = 0
+        s = self.s
+        n = self.n
+        while j < n:
+            c = s[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            elif c == '"' and depth == 0:
+                return s[i + 1 : j], j + 1
+            j += 1
+        raise BibParseError("unterminated '\"'")
+
+    def _skip_paren_group(self, i: int) -> int:
+        depth = 0
+        j = i
+        s = self.s
+        n = self.n
+        while j < n:
+            c = s[j]
+            if c == "\\":
+                j += 2
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            j += 1
+        raise BibParseError("unterminated '('")
+
+    def _skip_group(self, k: int, op: str) -> int:
+        if op == "{":
+            _, end = self._read_braced(k)
+            return end
+        return self._skip_paren_group(k)
+
+    # -- parsing ----------------------------------------------------------
+    def parse(self) -> list[BibEntry]:
+        i = 0
+        s = self.s
+        n = self.n
+        while True:
+            j = s.find("@", i)
+            if j < 0:
+                break
+            m = re.match(r"@\s*([A-Za-z]+)\s*([{(])", s[j : j + 120])
+            if not m:
+                i = j + 1
+                continue
+            typ = m.group(1).lower()
+            op = m.group(2)
+            k = j + m.end() - 1  # index of the opening brace/paren
+            try:
+                if typ == "string":
+                    end = self._skip_group(k, op)
+                    body = s[k + 1 : end - 1]
+                    if "=" in body:
+                        name, val = body.split("=", 1)
+                        self.strings[name.strip().lower()] = self._string_value(val.strip())
+                    i = end
+                    continue
+                if typ in ("comment", "preamble"):
+                    i = self._skip_group(k, op)
+                    continue
+                entry, end = self._parse_entry(k, op, typ)
+                if entry is not None:
+                    if entry.key in self._seen_keys:
+                        self.warnings.append(f"duplicate entry key ignored: {entry.key}")
+                    else:
+                        self._seen_keys.add(entry.key)
+                        self.entries.append(entry)
+                i = end
+            except BibParseError as exc:
+                self.warnings.append(f"{exc} near offset {j}")
+                i = k + 1
+        self._resolve_crossrefs()
+        return self.entries
+
+    def _string_value(self, val: str) -> str:
+        val = val.strip()
+        if val.startswith("{") and val.endswith("}"):
+            return val[1:-1]
+        if val.startswith('"') and val.endswith('"'):
+            return val[1:-1]
+        return self.strings.get(val.lower(), val)
+
+    def _parse_entry(self, k: int, op: str, typ: str) -> tuple[BibEntry | None, int]:
+        s = self.s
+        n = self.n
+        p = k + 1
+        while p < n and s[p] in " \t\r\n":
+            p += 1
+        key_start = p
+        while p < n and s[p] not in ",)}":
+            p += 1
+        if p >= n or s[p] != ",":
+            raise BibParseError(f"entry '{typ}' has no key/comma")
+        key = s[key_start:p].strip()
+        if not key:
+            raise BibParseError(f"entry '{typ}' has empty key")
+        pos = p + 1
+        fields: dict[str, str] = {}
+        while True:
+            while pos < n and s[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= n:
+                raise BibParseError(f"unterminated entry '{key}'")
+            if s[pos] == "}" or (op == "(" and s[pos] == ")"):
+                pos += 1
+                break
+            m = re.match(r"([A-Za-z][A-Za-z0-9_:+\-]*)\s*=", s[pos : pos + 100])
+            if not m:
+                raise BibParseError(f"bad field in entry '{key}'")
+            name = m.group(1).lower()
+            pos += m.end()
+            parts: list[str] = []
+            while True:
+                while pos < n and s[pos] in " \t\r\n":
+                    pos += 1
+                if pos >= n:
+                    raise BibParseError(f"unterminated value for '{name}' in '{key}'")
+                c = s[pos]
+                if c == "{":
+                    v, pos = self._read_braced(pos)
+                elif c == '"':
+                    v, pos = self._read_quoted(pos)
+                else:
+                    m2 = re.match(r"[^\s,#(){}=\"']+", s[pos : pos + 300])
+                    if not m2:
+                        raise BibParseError(f"bad value for '{name}' in '{key}'")
+                    tok = m2.group(0)
+                    pos += len(tok)
+                    v = self.strings.get(tok.lower(), tok)
+                parts.append(v)
+                while pos < n and s[pos] in " \t\r\n":
+                    pos += 1
+                if pos < n and s[pos] == "#":
+                    pos += 1
+                    continue
+                break
+            fields[name] = "".join(parts)
+        return BibEntry(typ, key, fields), pos
+
+    # -- crossref inheritance --------------------------------------------
+    _NO_INHERIT = {
+        "crossref",
+        "title",
+        "subtitle",
+        "author",
+        "translator",
+        "pages",
+        "chapter",
+        "doi",
+        "url",
+        "urldate",
+        "abstract",
+        "keywords",
+        "note",
+        "file",
+        "ids",
+        "options",
+        "shorttitle",
+        "sorttitle",
+        "sortname",
+        "related",
+        "relatedtype",
+        "addendum",
+        "pagetotal",
+        "editortype",
+    }
+
+    _BOOKTITLE_FROM_PARENT = {
+        "inbook",
+        "incollection",
+        "suppbook",
+        "suppcollection",
+        "inproceedings",
+        "conference",
+        "inreference",
+    }
+
+    def _resolve_crossrefs(self) -> None:
+        by_key: dict[str, BibEntry] = {e.key: e for e in self.entries}
+        # BibLaTeX `ids = {alias1, alias2}` provides alternative cite keys that
+        # crossref (and \nocite) may refer to.
+        for e in self.entries:
+            ids = e.fields.get("ids", "").strip()
+            if not ids:
+                continue
+            for alias in _split_commas(ids):
+                a = alias.strip().strip("{}").strip()
+                if a:
+                    by_key.setdefault(a, e)
+        for e in self.entries:
+            parent_key = e.fields.get("crossref", "").strip().strip("{}").strip()
+            if not parent_key:
+                continue
+            parent = by_key.get(parent_key)
+            if parent is None:
+                self.warnings.append(f"crossref target not found: {e.key} -> {parent_key}")
+                continue
+            for k, v in parent.fields.items():
+                if k in self._NO_INHERIT:
+                    continue
+                if k not in e.fields or not e.fields[k].strip():
+                    e.fields[k] = v
+            # For chapters/papers crossref'ing a book/proceedings/collection, the
+            # parent's title is the child's booktitle.
+            if (
+                e.type in self._BOOKTITLE_FROM_PARENT
+                and not e.fields.get("booktitle", "").strip()
+                and parent.fields.get("title", "").strip()
+            ):
+                e.fields["booktitle"] = parent.fields["title"]
+
+
+def parse_bib(text: str) -> tuple[list[BibEntry], list[str]]:
+    p = BibParser(text)
+    entries = p.parse()
+    return entries, p.warnings
+
+
+# ---------------------------------------------------------------------------
+# Author/editor name parsing
+# ---------------------------------------------------------------------------
+def _is_wrapped_braces(s: str) -> tuple[bool, str]:
+    """True if the entire string is one {...} group (returns inner content)."""
+    s = s.strip()
+    if not s.startswith("{"):
+        return False, s
+    depth = 0
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i == len(s) - 1, s[1:-1]
+        i += 1
+    return False, s
+
+
+def _split_top_level(s: str, is_sep) -> list[str]:
+    """Split on separators only at brace depth 0.  is_sep(s, i, depth) -> length>0 or 0."""
+    parts: list[str] = []
+    start = 0
+    depth = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "{":
+            depth += 1
+            i += 1
+            continue
+        if c == "}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0:
+            ln = is_sep(s, i)
+            if ln:
+                parts.append(s[start:i])
+                i += ln
+                start = i
+                continue
+        i += 1
+    parts.append(s[start:])
+    return parts
+
+
+def _split_and(s: str) -> list[str]:
+    def sep(st: str, i: int) -> int:
+        m = re.match(r"[ \t\r\n]+[Aa][Nn][Dd][ \t\r\n]+", st[i:])
+        return m.end() if m else 0
+
+    return _split_top_level(s, sep)
+
+
+def _split_commas(s: str) -> list[str]:
+    def sep(st: str, i: int) -> int:
+        return 1 if st[i] == "," else 0
+
+    return _split_top_level(s, sep)
+
+
+def _split_ws(s: str) -> list[str]:
+    def sep(st: str, i: int) -> int:
+        m = re.match(r"\s+", st[i:])
+        return m.end() if m else 0
+
+    out = []
+    for part in _split_top_level(s, sep):
+        p = part.strip()
+        if p:
+            out.append(p)
+    return out
+
+
+def parse_names(raw: str) -> list[dict[str, str]]:
+    """Parse a BibTeX name list into Zotero creator name dicts."""
+    if not raw or not raw.strip():
+        return []
+    names: list[dict[str, str]] = []
+    for chunk in _split_and(raw):
+        chunk = re.sub(r"\s+", " ", chunk).strip()
+        if not chunk:
+            continue
+        if chunk.lower() in ("others", "et al.", "et al", "..."):
+            continue
+        wrapped, inner = _is_wrapped_braces(chunk)
+        if wrapped:
+            name = clean_latex(inner)
+            if name:
+                names.append({"name": name})
+            continue
+        parts = [p.strip() for p in _split_commas(chunk)]
+        if len(parts) == 1:
+            tokens = _split_ws(parts[0])
+            if not tokens:
+                continue
+            if len(tokens) == 1:
+                name = clean_latex(tokens[0])
+                if name:
+                    names.append({"name": name})
+                continue
+            von_idx = None
+            for idx in range(1, len(tokens)):
+                t = tokens[idx].lstrip("{")
+                if t and t[0].isalpha() and t[0].islower():
+                    von_idx = idx
+                    break
+            if von_idx is not None and von_idx < len(tokens):
+                last = " ".join(tokens[von_idx:])
+                first = " ".join(tokens[:von_idx])
+            else:
+                last = tokens[-1]
+                first = " ".join(tokens[:-1])
+            first_c = clean_latex(first)
+            last_c = clean_latex(last)
+            if last_c:
+                names.append({"firstName": first_c, "lastName": last_c})
+        elif len(parts) == 2:
+            last_c = clean_latex(parts[0])
+            first_c = clean_latex(parts[1])
+            if last_c and first_c:
+                names.append({"firstName": first_c, "lastName": last_c})
+            elif last_c:
+                names.append({"name": last_c})
+        else:
+            last_c = clean_latex(parts[0])
+            suffix = clean_latex(parts[1])
+            first_c = clean_latex(",".join(parts[2:]))
+            if suffix:
+                last_c = f"{last_c}, {suffix}"
+            if last_c and first_c:
+                names.append({"firstName": first_c, "lastName": last_c})
+            elif last_c:
+                names.append({"name": last_c})
+    return names
+
+
+# ---------------------------------------------------------------------------
+# Bib entry -> Zotero item JSON
+# ---------------------------------------------------------------------------
+_MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+
+def _parse_month(v: str) -> int | None:
+    if not v:
+        return None
+    v = v.strip().strip("{}").strip().strip('"').strip().lower().rstrip(".")
+    if v in _MONTHS:
+        return _MONTHS[v]
+    if re.fullmatch(r"\d{1,2}", v):
+        n = int(v)
+        if 1 <= n <= 12:
+            return n
+    return None
+
+
+def build_date(fields: dict[str, str]) -> str:
+    date = clean_latex(fields.get("date", ""))
+    if date:
+        # YYYY/YYYY ranges → en dash
+        date = re.sub(r"(?<=\d)/(?=\d)", "–", date)
+        return date
+    year = clean_latex(fields.get("year", ""))
+    month = _parse_month(clean_latex(fields.get("month", "")))
+    if year and month:
+        return f"{year}-{month:02d}"
+    if year:
+        return year
+    return ""
+
+
+def build_extra(fields: dict[str, str]) -> str:
+    parts: list[str] = []
+    note = clean_latex(fields.get("note", ""))
+    if note:
+        parts.append(note)
+    addendum = clean_latex(fields.get("addendum", ""))
+    if addendum:
+        parts.append(addendum)
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# `file` field -> linked-file attachments
+# ---------------------------------------------------------------------------
+_MIME_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".epub": "application/epub+zip",
+    ".djvu": "image/vnd.djvu",
+    ".djv": "image/vnd.djvu",
+    ".mobi": "application/x-mobipocket-ebook",
+    ".azw": "application/vnd.amazon.ebook",
+    ".azw3": "application/vnd.amazon.ebook",
+    ".txt": "text/plain",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".xml": "application/xml",
+    ".json": "application/json",
+    ".rtf": "application/rtf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".zip": "application/zip",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+
+
+def _split_unescaped(s: str, sep: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\" and i + 1 < n:
+            cur.append(c)
+            cur.append(s[i + 1])
+            i += 2
+            continue
+        if c == sep:
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def _decode_path_component(s: str) -> str:
+    """Decode BibTeX/Zotero path escaping (\\:, \\;, \\$, \\_, braces)."""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\" and i + 1 < n and s[i + 1] in r":;$\{}_&#%~":
+            out.append(s[i + 1])
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out).strip().strip("{}").strip()
+
+
+def parse_file_field(raw: str) -> list[tuple[str, str, str]]:
+    """Parse a BibLaTeX `file` field into (title, path, mimetype) records.
+
+    Handles a bare path as well as `title:path:mime` records separated by `;`.
+    """
+    records: list[tuple[str, str, str]] = []
+    if not raw or not raw.strip():
+        return records
+    for rec in _split_unescaped(raw, ";"):
+        rec = rec.strip()
+        if not rec:
+            continue
+        fields = [_decode_path_component(x) for x in _split_unescaped(rec, ":")]
+        if len(fields) == 1:
+            title, path, mime = "", fields[0], ""
+        elif len(fields) == 3:
+            title, path, mime = fields
+        else:
+            # Ambiguous (e.g. colon in filename): treat the whole record as path
+            title, path, mime = "", _decode_path_component(rec), ""
+        path = path.strip()
+        if not path:
+            continue
+        records.append((title.strip(), path, mime.strip()))
+    return records
+
+
+def resolve_attachments(
+    entry: BibEntry, attachments_root: str | Path | None
+) -> tuple[list[dict[str, Any]], int]:
+    """Return (Zotero attachment item payloads, missing-file count) for a `file` field."""
+    raw = entry.fields.get("file", "")
+    if not raw or not raw.strip():
+        return [], 0
+    root = Path(attachments_root).expanduser() if attachments_root else None
+    attachments: list[dict[str, Any]] = []
+    missing = 0
+    for title, path, mime in parse_file_field(raw):
+        p = os.path.expanduser(path)
+        if not os.path.isabs(p):
+            if root is None:
+                log.debug(
+                    "relative attachment path %r for %s but no attachments root "
+                    "is configured (--attachments-root / %s)",
+                    p,
+                    entry.key,
+                    ENV_ATTACHMENTS_ROOT,
+                )
+                missing += 1
+                continue
+            p = os.path.join(str(root), p)
+        p = os.path.abspath(os.path.normpath(p))
+        if not os.path.isfile(p):
+            log.debug("attachment file not found for %s: %s", entry.key, p)
+            missing += 1
+            continue
+        ext = os.path.splitext(p)[1].lower()
+        ctype = mime if "/" in mime else _MIME_BY_EXT.get(ext, "application/octet-stream")
+        base = os.path.basename(p)
+        # Note: linkMode must precede path (Zotero's fromJSON requires linkMode set first)
+        attachments.append(
+            {
+                "itemType": "attachment",
+                "linkMode": "linked_file",
+                "title": title or base,
+                "path": p,
+                "contentType": ctype,
+            }
+        )
+    return attachments, missing
+
+
+def build_item(entry: BibEntry) -> dict[str, Any]:
+    """Map a BibEntry to a Zotero Web API item object."""
+    ztype = TYPE_MAP.get(entry.type, "document")
+    allowed_fields, allowed_creators = SCHEMA[ztype]
+    f = entry.fields
+    fields: dict[str, str] = {}
+
+    def raw(*names: str) -> str:
+        for n in names:
+            v = f.get(n)
+            if v is not None and str(v).strip():
+                return str(v)
+        return ""
+
+    def clean(*names: str) -> str:
+        v = raw(*names)
+        return clean_latex(v) if v else ""
+
+    def put(name: str, value: str | None) -> None:
+        if not value:
+            return
+        value = value.strip()
+        if not value:
+            return
+        if name not in allowed_fields:
+            log.debug("dropping unsupported field %s for %s (%s)", name, ztype, entry.key)
+            return
+        fields[name] = value
+
+    # --- title / common fields ------------------------------------------
+    title = clean("title")
+    subtitle = clean("subtitle")
+    if subtitle and subtitle.lower() not in title.lower():
+        title = f"{title}: {subtitle}" if title else subtitle
+    put("title", title)
+    put("date", build_date(f))
+    put("abstractNote", clean("abstract"))
+    put("language", clean("langid", "language"))
+    put("shortTitle", clean("shorttitle"))
+    put("DOI", normalize_doi(raw("doi")))
+    put("ISBN", clean("isbn"))
+    put("ISSN", clean("issn"))
+    put("url", clean_url(raw("url")))
+    put("accessDate", clean_latex(raw("urldate")))
+    put("rights", clean("copyright"))
+    put("extra", build_extra(f))
+
+    # --- type-specific fields -------------------------------------------
+    if ztype == "journalArticle":
+        put("publicationTitle", clean("journaltitle", "journal"))
+        put("volume", clean("volume"))
+        put("issue", clean("number", "issue"))
+        put("pages", clean("pages"))
+        put("series", clean("series"))
+        put("publisher", clean("publisher"))
+        put("place", clean("location", "address"))
+    elif ztype == "book":
+        put("publisher", clean("publisher"))
+        put("place", clean("location", "address"))
+        put("edition", clean("edition"))
+        put("volume", clean("volume"))
+        put("numPages", clean("pagetotal"))
+        put("numberOfVolumes", clean("volumes"))
+        put("series", clean("series"))
+        put("seriesNumber", clean("number"))
+        put("originalDate", clean("origdate"))
+    elif ztype == "bookSection":
+        put("bookTitle", clean("booktitle"))
+        put("publisher", clean("publisher"))
+        put("place", clean("location", "address"))
+        put("pages", clean("pages"))
+        put("edition", clean("edition"))
+        put("volume", clean("volume"))
+        put("numberOfVolumes", clean("volumes"))
+        put("series", clean("series"))
+        put("seriesNumber", clean("number"))
+        put("originalDate", clean("origdate"))
+    elif ztype == "conferencePaper":
+        put("proceedingsTitle", clean("booktitle"))
+        put("conferenceName", clean("eventtitle"))
+        put("eventPlace", clean("location", "address"))
+        if raw("location") and raw("address"):
+            put("place", clean("address"))
+        put("publisher", clean("publisher", "organization"))
+        put("pages", clean("pages"))
+        put("volume", clean("volume"))
+        put("issue", clean("issue"))
+        put("series", clean("series"))
+        put("seriesNumber", clean("number"))
+        put("numberOfVolumes", clean("volumes"))
+    elif ztype == "thesis":
+        put("university", clean("institution", "school", "publisher"))
+        thesis_type = clean("type")
+        if not thesis_type:
+            thesis_type = {
+                "phdthesis": "PhD thesis",
+                "mastersthesis": "Master's thesis",
+                "thesis": "Thesis",
+            }.get(entry.type, "")
+        put("thesisType", thesis_type)
+        put("place", clean("location", "address"))
+        put("numPages", clean("pagetotal"))
+    elif ztype == "webpage":
+        put("websiteTitle", clean("howpublished", "organization"))
+        put("publisher", clean("publisher", "institution"))
+        put("place", clean("location", "address"))
+        put("websiteType", clean("type"))
+    elif ztype == "manuscript":
+        put("institution", clean("institution", "school", "publisher"))
+        put("place", clean("location", "address"))
+        put("numPages", clean("pagetotal"))
+        put("number", clean("number"))
+        put("manuscriptType", clean("type"))
+    elif ztype == "report":
+        put("institution", clean("institution", "school", "organization", "publisher"))
+        put("reportNumber", clean("number"))
+        put("reportType", clean("type"))
+        put("seriesTitle", clean("series"))
+        put("pages", clean("pages"))
+        put("place", clean("location", "address"))
+    elif ztype == "document":
+        put("publisher", clean("publisher", "institution", "organization"))
+        put("place", clean("location", "address"))
+        put("type", clean("type"))
+    elif ztype == "computerProgram":
+        put("company", clean("publisher", "organization", "institution"))
+        put("versionNumber", clean("version"))
+        put("place", clean("location", "address"))
+    elif ztype == "dataset":
+        put("repository", clean("publisher", "organization", "institution"))
+        put("repositoryLocation", clean("location", "address"))
+        put("versionNumber", clean("version"))
+        put("type", clean("type"))
+    elif ztype == "preprint":
+        put("repository", clean("publisher", "organization", "institution", "journaltitle", "journal"))
+        put("genre", clean("type"))
+        put("place", clean("location", "address"))
+    elif ztype == "standard":
+        put("publisher", clean("publisher", "institution"))
+        put("organization", clean("organization"))
+        put("edition", clean("edition"))
+        put("number", clean("number"))
+        put("place", clean("location", "address"))
+        put("versionNumber", clean("version"))
+    elif ztype == "encyclopediaArticle":
+        put("encyclopediaTitle", clean("booktitle", "journal"))
+        put("edition", clean("edition"))
+        put("publisher", clean("publisher"))
+        put("place", clean("location", "address"))
+        put("pages", clean("pages"))
+        put("volume", clean("volume"))
+        put("numberOfVolumes", clean("volumes"))
+        put("series", clean("series"))
+        put("seriesNumber", clean("number"))
+
+    put("citationKey", entry.key)
+
+    # --- creators -------------------------------------------------------
+    creators: list[dict[str, str]] = []
+
+    def add_creators(field_name: str, base_type: str, editortype: str = "") -> None:
+        raw_names = f.get(field_name, "")
+        if not raw_names or not raw_names.strip():
+            return
+        target = base_type
+        if base_type == "editor" and editortype:
+            et = clean_latex(editortype).lower()
+            if et == "translator":
+                target = "translator"
+            elif et in ("compiler", "organizer", "redactor", "founder", "editor"):
+                target = "editor"
+        if target not in allowed_creators:
+            if target == "author":
+                if "programmer" in allowed_creators:
+                    target = "programmer"
+                elif "contributor" in allowed_creators:
+                    target = "contributor"
+            elif target == "editor":
+                if "seriesEditor" in allowed_creators:
+                    target = "seriesEditor"
+                elif "contributor" in allowed_creators:
+                    target = "contributor"
+            elif target == "translator":
+                if "contributor" in allowed_creators:
+                    target = "contributor"
+            elif target == "programmer":
+                if "contributor" in allowed_creators:
+                    target = "contributor"
+        if target not in allowed_creators:
+            return
+        for name in parse_names(raw_names):
+            c = {"creatorType": target}
+            if "name" in name:
+                c["name"] = name["name"]
+            else:
+                c["firstName"] = name.get("firstName", "")
+                c["lastName"] = name.get("lastName", "")
+            creators.append(c)
+
+    add_creators("author", "author")
+    add_creators("editor", "editor", editortype=raw("editortype"))
+    add_creators("translator", "translator")
+
+    # --- keywords -> tags -----------------------------------------------
+    tags: list[dict[str, str]] = []
+    keywords = clean("keywords")
+    if keywords:
+        seen_tags: set[str] = set()
+        for part in re.split(r"[;,]", keywords):
+            t = part.strip()
+            if t and t not in seen_tags:
+                seen_tags.add(t)
+                tags.append({"tag": t})
+
+    item: dict[str, Any] = {"itemType": ztype}
+    item.update(fields)
+    if creators:
+        item["creators"] = creators
+    if tags:
+        item["tags"] = tags
+    return item
+
+
+def items_from_bib(text: str) -> tuple[list[tuple[BibEntry, dict[str, Any]]], list[str]]:
+    entries, warnings = parse_bib(text)
+    pairs: list[tuple[BibEntry, dict[str, Any]]] = []
+    for e in entries:
+        try:
+            pairs.append((e, build_item(e)))
+        except Exception as exc:  # keep going on one bad entry
+            warnings.append(f"failed to map entry {e.key}: {exc}")
+    return pairs, warnings
+
+
+# ---------------------------------------------------------------------------
+# State file
+# ---------------------------------------------------------------------------
+def default_state_path() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    return base / "zotero-watcher" / "state.json"
+
+
+class State:
+    def __init__(self, path: Path):
+        self.path = path
+        self.data: dict[str, Any] = {}
+        self.dirty = False
+        self.load()
+
+    def load(self) -> None:
+        try:
+            if self.path.exists():
+                with self.path.open(encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    self.data = data
+        except Exception as exc:
+            log.warning("could not read state file %s (%s); starting fresh", self.path, exc)
+            self.data = {}
+        if not isinstance(self.data.get("imported"), dict):
+            self.data["imported"] = {}
+
+    def set(self, key: str, value: Any) -> None:
+        if self.data.get(key) != value:
+            self.data[key] = value
+            self.dirty = True
+
+    def save(self) -> None:
+        self.data["version"] = STATE_VERSION
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False, indent=1, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except Exception as exc:
+            log.warning("could not write state file %s: %s", self.path, exc)
+
+
+# ---------------------------------------------------------------------------
+# Zotero Local API client
+# ---------------------------------------------------------------------------
+class ZoteroUnavailable(Exception):
+    """Zotero isn't running, Local API is disabled, or the connection failed."""
+
+
+class LocalApiDisabled(ZoteroUnavailable):
+    pass
+
+
+class AuthDenied(Exception):
+    pass
+
+
+class WriteError(Exception):
+    pass
+
+
+class ZoteroClient:
+    def __init__(
+        self,
+        state: State,
+        base_url: str = DEFAULT_BASE_URL,
+        authorize_timeout: float = 180.0,
+    ):
+        self.state = state
+        self.base_url = base_url.rstrip("/")
+        self.authorize_timeout = authorize_timeout
+        self.server_id: str | None = state.data.get("server_id")
+        self.api_key: str | None = None
+        self.remember = bool(state.data.get("remember"))
+        if state.data.get("remember") and state.data.get("api_key"):
+            self.api_key = state.data["api_key"]
+
+    # -- HTTP helpers -----------------------------------------------------
+    def _http(
+        self,
+        method: str,
+        path: str,
+        payload: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        url = self.base_url + path
+        data = None
+        hdrs = {"Accept": "application/json", "User-Agent": f"{APP_NAME}/1.0"}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, body
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            hdrs_out = {k.lower(): v for k, v in (e.headers or {}).items()}
+            e.close()
+            return e.code, hdrs_out, body
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            reason = getattr(e, "reason", e)
+            raise ZoteroUnavailable(f"cannot reach Zotero at {self.base_url}: {reason}") from e
+
+    @staticmethod
+    def _json(body: bytes) -> Any:
+        try:
+            return json.loads(body.decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _err_msg(body: bytes) -> str:
+        data = ZoteroClient._json(body)
+        if isinstance(data, dict):
+            for k in ("message", "error", "msg"):
+                v = data.get(k)
+                if isinstance(v, str) and v:
+                    return v
+            return json.dumps(data, ensure_ascii=False)[:300]
+        text = body.decode("utf-8", errors="replace").strip()
+        return text[:300]
+
+    # -- server id / auth -------------------------------------------------
+    def ensure_server_id(self, refresh: bool = False) -> str:
+        if not refresh and self.server_id:
+            return self.server_id
+        st, hdrs, body = self._http("GET", "/api/", timeout=10.0)
+        if st == 403:
+            raise LocalApiDisabled(
+                "Zotero Local API returned 403 — enable 'Allow other applications on "
+                "this computer to communicate with Zotero' in Zotero → Settings → Advanced"
+            )
+        sid = hdrs.get("zotero-server-id")
+        if not sid:
+            st2, hdrs2, _ = self._http("GET", "/api/users/0/items?limit=1", timeout=15.0)
+            if st2 == 403:
+                raise LocalApiDisabled(
+                    "Zotero Local API returned 403 — enable 'Allow other applications on "
+                    "this computer to communicate with Zotero' in Zotero → Settings → Advanced"
+                )
+            sid = hdrs2.get("zotero-server-id")
+        if not sid:
+            raise ZoteroUnavailable(
+                "Zotero local API did not return a Zotero-Server-ID header (Zotero 10+ required)"
+            )
+        self.server_id = sid
+        self.state.set("server_id", sid)
+        return sid
+
+    def invalidate_key(self) -> None:
+        self.api_key = None
+        self.remember = False
+        if "api_key" in self.state.data:
+            self.state.data.pop("api_key", None)
+            self.state.dirty = True
+        self.state.set("remember", False)
+
+    def ensure_api_key(self) -> str:
+        if self.api_key:
+            return self.api_key
+        stored = self.state.data.get("api_key")
+        if stored and self.state.data.get("remember"):
+            self.api_key = stored
+            self.remember = True
+            return stored
+        return self.authorize()
+
+    def authorize(self) -> str:
+        for _ in range(4):
+            sid = self.ensure_server_id()
+            log.info("Requesting write authorization from Zotero (approve the dialog in Zotero)...")
+            st, hdrs, body = self._http(
+                "POST",
+                "/api/local/authorize",
+                payload={"appName": APP_NAME},
+                headers={"Zotero-Server-ID": sid},
+                timeout=self.authorize_timeout,
+            )
+            if st == 200:
+                data = self._json(body)
+                key = data.get("key") if isinstance(data, dict) else None
+                remember = bool(data.get("remember")) if isinstance(data, dict) else False
+                if not key:
+                    raise WriteError("Zotero authorize response did not include a key")
+                self.api_key = key
+                self.remember = remember
+                if remember:
+                    self.state.set("api_key", key)
+                    self.state.set("remember", True)
+                else:
+                    if "api_key" in self.state.data:
+                        self.state.data.pop("api_key", None)
+                    self.state.set("remember", False)
+                self.state.save()
+                log.info(
+                    "Zotero write authorization granted (%s)",
+                    "remembered" if remember else "single-use",
+                )
+                return key
+            if st == 403:
+                raise AuthDenied("Write authorization was denied in Zotero")
+            if st == 429:
+                wait = self._retry_after(hdrs, 5)
+                log.info("Zotero rate-limited authorization (429); waiting %ss", wait)
+                time.sleep(wait)
+                continue
+            if st in (412, 428):
+                log.debug("server id mismatch (%s); refreshing", st)
+                self.server_id = None
+                self.state.data.pop("server_id", None)
+                self.state.dirty = True
+                continue
+            if st == 404:
+                raise ZoteroUnavailable(
+                    "Zotero local API has no /api/local/authorize (Zotero 10+ required)"
+                )
+            raise WriteError(f"Zotero authorization failed: HTTP {st}: {self._err_msg(body)}")
+        raise WriteError("Zotero authorization failed after retries")
+
+    @staticmethod
+    def _retry_after(headers: dict[str, str], default: int) -> int:
+        try:
+            v = int(float(headers.get("retry-after", default)))
+            return max(1, min(v, 120))
+        except Exception:
+            return default
+
+    # -- reads ------------------------------------------------------------
+    def _get_list(self, path: str, timeout: float = 30.0) -> list[dict[str, Any]]:
+        last_err = ""
+        for _ in range(3):
+            sid = self.ensure_server_id()
+            st, hdrs, body = self._http(
+                "GET", path, headers={"Zotero-Server-ID": sid}, timeout=timeout
+            )
+            if st == 200:
+                data = self._json(body)
+                if isinstance(data, list):
+                    return data
+                raise ZoteroUnavailable(f"unexpected response from Zotero GET {path}")
+            if st == 403:
+                raise LocalApiDisabled(
+                    "Zotero Local API returned 403 — enable 'Allow other applications on "
+                    "this computer to communicate with Zotero' in Zotero → Settings → Advanced"
+                )
+            if st in (412, 428):
+                self.server_id = None
+                self.state.data.pop("server_id", None)
+                self.state.dirty = True
+                continue
+            if st == 429:
+                time.sleep(self._retry_after(hdrs, 5))
+                continue
+            last_err = f"HTTP {st}: {self._err_msg(body)}"
+            break
+        raise ZoteroUnavailable(f"GET {path} failed: {last_err or 'unknown error'}")
+
+    def list_items(self) -> list[dict[str, Any]]:
+        return self._get_list("/api/users/0/items")
+
+    def list_collections(self) -> list[dict[str, Any]]:
+        return self._get_list("/api/users/0/collections")
+
+    # -- writes -----------------------------------------------------------
+    def post_objects(self, path: str, objects: list[dict[str, Any]]) -> dict[str, Any]:
+        last_err = ""
+        for _ in range(6):
+            sid = self.ensure_server_id()
+            key = self.ensure_api_key()
+            headers = {
+                "Zotero-API-Key": key,
+                "Zotero-Server-ID": sid,
+                # Zotero requires 5-32 chars; uuid4().hex is 32
+                "Zotero-Write-Token": uuid.uuid4().hex,
+            }
+            st, hdrs, body = self._http(
+                "POST", path, payload=objects, headers=headers, timeout=90.0
+            )
+            if st == 200:
+                data = self._json(body)
+                if not isinstance(data, dict):
+                    raise WriteError("Zotero write returned invalid JSON")
+                if not self.remember:
+                    # single-use key: it has been consumed by this successful write
+                    self.api_key = None
+                return data
+            if st == 401:
+                log.info("Zotero rejected the write key (401); re-authorizing")
+                self.invalidate_key()
+                continue
+            if st == 403:
+                raise AuthDenied(f"Zotero denied the write: {self._err_msg(body)}")
+            if st in (412, 428):
+                log.debug("server id mismatch (%s); refreshing", st)
+                self.server_id = None
+                self.state.data.pop("server_id", None)
+                self.state.dirty = True
+                continue
+            if st == 429:
+                wait = self._retry_after(hdrs, 5)
+                log.info("Zotero asked to slow down (429); waiting %ss", wait)
+                time.sleep(wait)
+                continue
+            if st == 409:
+                raise WriteError("Zotero library is locked (409); try again later")
+            if st == 413:
+                raise WriteError("Zotero rejected the batch as too large (413)")
+            last_err = f"HTTP {st}: {self._err_msg(body)}"
+            raise WriteError(f"Zotero write to {path} failed: {last_err}")
+        raise WriteError(f"Zotero write to {path} failed after retries: {last_err}")
+
+    def get_or_create_collection(self, name: str) -> str:
+        for c in self.list_collections():
+            d = c.get("data", c)
+            if d.get("name") == name and d.get("key"):
+                return d["key"]
+        log.info("Collection '%s' not found; creating it", name)
+        resp = self.post_objects("/api/users/0/collections", [{"name": name}])
+        successful = resp.get("successful") or resp.get("success") or {}
+        failed = resp.get("failed") or {}
+        if failed:
+            msg = "; ".join(
+                (v.get("message") if isinstance(v, dict) else str(v))
+                for v in failed.values()
+            )
+            raise WriteError(f"could not create collection '{name}': {msg}")
+        val = successful.get("0")
+        key = None
+        if isinstance(val, str):
+            key = val
+        elif isinstance(val, dict):
+            key = val.get("key") or (val.get("data") or {}).get("key")
+        if not key:
+            raise WriteError(f"collection '{name}' created but no key in response")
+        return key
+
+    def _write_chunk(
+        self,
+        chunk: list[tuple[str, dict[str, Any]]],
+        created: dict[str, str],
+        failed: dict[str, str],
+        allow_key_fallback: bool,
+    ) -> None:
+        resp = self.post_objects("/api/users/0/items", [it for _, it in chunk])
+        successful = resp.get("successful") or resp.get("success") or {}
+        unchanged = resp.get("unchanged") or {}
+        failed_map = resp.get("failed") or {}
+        fallback: list[tuple[str, dict[str, Any]]] = []
+        for i, (ck, item) in enumerate(chunk):
+            si = str(i)
+            if si in successful:
+                val = successful[si]
+                if isinstance(val, str):
+                    ikey = val
+                elif isinstance(val, dict):
+                    ikey = val.get("key") or (val.get("data") or {}).get("key") or ""
+                else:
+                    ikey = ""
+                created[ck] = ikey
+            elif si in unchanged:
+                val = unchanged[si]
+                ikey = val if isinstance(val, str) else (val.get("key") if isinstance(val, dict) else "")
+                created[ck] = ikey or ""
+            elif si in failed_map:
+                err = failed_map[si]
+                code = err.get("code") if isinstance(err, dict) else None
+                msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                low = msg.lower()
+                if (
+                    allow_key_fallback
+                    and "citationKey" in item
+                    and (
+                        "citationkey" in low
+                        or "citation key" in low
+                        or ("invalid" in low and "key" in low)
+                    )
+                ):
+                    fb = dict(item)
+                    fb.pop("citationKey", None)
+                    extra = fb.get("extra", "")
+                    fb["extra"] = (
+                        f"Citation Key: {ck}" + ("\n" + extra if extra else "")
+                    ).strip()
+                    fallback.append((ck, fb))
+                else:
+                    failed[ck] = f"HTTP {code}: {msg}" if code else msg
+            else:
+                failed[ck] = "no result returned by Zotero for this item"
+        if fallback:
+            log.warning(
+                "Zotero rejected the citationKey field for %d item(s); retrying with "
+                "the key stored in Extra",
+                len(fallback),
+            )
+            self._write_chunk(fallback, created, failed, allow_key_fallback=False)
+
+    def create_items(
+        self, pairs: list[tuple[str, dict[str, Any]]]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        created: dict[str, str] = {}
+        failed: dict[str, str] = {}
+        for start in range(0, len(pairs), 50):
+            self._write_chunk(pairs[start : start + 50], created, failed, True)
+        return created, failed
+
+    def create_attachments(
+        self, pairs: list[tuple[str, str, dict[str, Any]]]
+    ) -> tuple[dict[str, list[str]], dict[str, str]]:
+        """Create child attachment items.
+
+        pairs: (citation_key, parent_item_key, attachment item dict).
+        Returns (citation_key -> [attachment item keys], citation_key -> error).
+        """
+        created: dict[str, list[str]] = {}
+        failed: dict[str, str] = {}
+        for start in range(0, len(pairs), 50):
+            chunk = pairs[start : start + 50]
+            payload: list[dict[str, Any]] = []
+            for _, parent_key, att in chunk:
+                d = dict(att)
+                d["parentItem"] = parent_key
+                payload.append(d)
+            resp = self.post_objects("/api/users/0/items", payload)
+            successful = resp.get("successful") or resp.get("success") or {}
+            failed_map = resp.get("failed") or {}
+            for i, (ck, _parent_key, _att) in enumerate(chunk):
+                si = str(i)
+                if si in successful:
+                    val = successful[si]
+                    if isinstance(val, str):
+                        akey = val
+                    elif isinstance(val, dict):
+                        akey = val.get("key") or (val.get("data") or {}).get("key") or ""
+                    else:
+                        akey = ""
+                    created.setdefault(ck, []).append(akey)
+                elif si in failed_map:
+                    err = failed_map[si]
+                    code = err.get("code") if isinstance(err, dict) else None
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    failed[ck] = f"HTTP {code}: {msg}" if code else msg
+                else:
+                    failed[ck] = "no result returned by Zotero for attachment"
+        return created, failed
+
+
+# ---------------------------------------------------------------------------
+# Library deduplication index
+# ---------------------------------------------------------------------------
+def library_index(items: Iterable[dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (citationKey -> itemKey, lower(DOI) -> itemKey) from Zotero items."""
+    citekeys: dict[str, str] = {}
+    dois: dict[str, str] = {}
+    for it in items:
+        d = it.get("data", it) if isinstance(it, dict) else {}
+        if not isinstance(d, dict):
+            continue
+        if d.get("itemType") in ("attachment", "note", "annotation"):
+            continue
+        ikey = d.get("key") or it.get("key") or ""
+        ck = (d.get("citationKey") or "").strip()
+        if ck:
+            citekeys.setdefault(ck, ikey)
+        extra = d.get("extra") or ""
+        if isinstance(extra, str):
+            for line in extra.splitlines():
+                m = re.match(r"\s*(?:citation key|citationkey|citekey)\s*:\s*(.+)$", line, re.I)
+                if m:
+                    citekeys.setdefault(m.group(1).strip(), ikey)
+        doi = normalize_doi(d.get("DOI") or "")
+        if doi:
+            dois.setdefault(doi.lower(), ikey)
+    return citekeys, dois
+
+
+# ---------------------------------------------------------------------------
+# Sync logic
+# ---------------------------------------------------------------------------
+@dataclass
+class SyncResult:
+    entries: int = 0
+    added: int = 0
+    present: int = 0
+    skipped_state: int = 0
+    skipped_doi: int = 0
+    failed: int = 0
+    attachments: int = 0
+    attachments_failed: int = 0
+    attachments_missing: int = 0
+
+
+def sync_bib(
+    text: str,
+    client: ZoteroClient | None,
+    state: State,
+    collection: str | None = None,
+    dry_run: bool = False,
+    dump_json: bool = False,
+    attachments_root: str | Path | None = None,
+    link_files: bool = True,
+) -> SyncResult:
+    pairs, warnings = items_from_bib(text)
+    for w in warnings:
+        log.debug("bib warning: %s", w)
+    result = SyncResult(entries=len(pairs))
+    if warnings and not pairs:
+        raise WriteError("could not parse any entries from the bibliography file")
+
+    existing_keys: dict[str, str] = {}
+    existing_dois: dict[str, str] = {}
+    if client is not None:
+        try:
+            items = client.list_items()
+            existing_keys, existing_dois = library_index(items)
+        except LocalApiDisabled:
+            raise
+        except ZoteroUnavailable as exc:
+            if not dry_run:
+                raise
+            log.warning("could not consult Zotero library (%s); showing all entries", exc)
+            client = None
+
+    imported: dict[str, Any] = state.data.setdefault("imported", {})
+    to_add: list[tuple[BibEntry, dict[str, Any]]] = []
+    state_changed = False
+    for entry, item in pairs:
+        ck = entry.key
+        if ck in imported:
+            result.skipped_state += 1
+            continue
+        if ck in existing_keys:
+            imported[ck] = {"itemKey": existing_keys[ck], "source": "present"}
+            state_changed = True
+            result.present += 1
+            continue
+        doi = normalize_doi(entry.fields.get("doi", "")).lower()
+        if doi and doi in existing_dois:
+            imported[ck] = {"itemKey": existing_dois[doi], "source": "doi"}
+            state_changed = True
+            result.skipped_doi += 1
+            continue
+        to_add.append((entry, item))
+
+    if state_changed and not dry_run:
+        state.save()
+
+    if not to_add:
+        log.info(
+            "up to date: %d entries (%d in state, %d already in Zotero, %d matching by DOI)",
+            result.entries,
+            result.skipped_state,
+            result.present,
+            result.skipped_doi,
+        )
+        return result
+
+    if dry_run:
+        att_total = 0
+        att_missing = 0
+        if link_files:
+            for entry, _item in to_add:
+                atts, missing = resolve_attachments(entry, attachments_root)
+                att_total += len(atts)
+                att_missing += missing
+        log.info(
+            "dry run: %d entries, %d would be added, %d already in state, %d already in "
+            "Zotero, %d matching by DOI; %d file attachment(s) would be linked (%d missing file)",
+            result.entries,
+            len(to_add),
+            result.skipped_state,
+            result.present,
+            result.skipped_doi,
+            att_total,
+            att_missing,
+        )
+        for entry, item in to_add:
+            log.info(
+                "would add %s [%s] %s",
+                entry.key,
+                item.get("itemType", "?"),
+                (item.get("title") or "")[:80],
+            )
+        if dump_json:
+            print(json.dumps([it for _, it in to_add], ensure_ascii=False, indent=2))
+        result.added = 0
+        return result
+
+    assert client is not None
+    if collection:
+        coll_key = client.get_or_create_collection(collection)
+        for _, item in to_add:
+            item["collections"] = [coll_key]
+
+    log.info("importing %d new entries into Zotero...", len(to_add))
+    created, failed = client.create_items([(e.key, it) for e, it in to_add])
+    for ck, ikey in created.items():
+        imported[ck] = {"itemKey": ikey, "source": "added"}
+    for ck, msg in failed.items():
+        log.error("failed to import %s: %s", ck, msg)
+    result.added = len(created)
+    result.failed = len(failed)
+
+    # Link `file` fields as child linked-file attachments on the newly created items.
+    if link_files and created:
+        attachment_pairs: list[tuple[str, str, dict[str, Any]]] = []
+        for entry, _item in to_add:
+            parent_key = created.get(entry.key)
+            if not parent_key:
+                continue
+            atts, missing = resolve_attachments(entry, attachments_root)
+            result.attachments_missing += missing
+            for att in atts:
+                attachment_pairs.append((entry.key, parent_key, att))
+        if attachment_pairs:
+            log.info("linking %d file attachment(s) to Zotero items...", len(attachment_pairs))
+            att_created, att_failed = client.create_attachments(attachment_pairs)
+            for ck, akeys in att_created.items():
+                rec = imported.setdefault(ck, {"itemKey": created.get(ck, ""), "source": "added"})
+                rec.setdefault("attachments", []).extend(akeys)
+                result.attachments += len(akeys)
+            for ck, msg in att_failed.items():
+                log.error("failed to link file attachment for %s: %s", ck, msg)
+            result.attachments_failed = len(att_failed)
+        if result.attachments_missing:
+            log.warning(
+                "%d file path(s) in the .bib did not resolve to an existing file; "
+                "no attachment created for them (base directory: %s)",
+                result.attachments_missing,
+                attachments_root or "(not configured)",
+            )
+
+    state.save()
+    log.info(
+        "imported %d entries (%d failed), linked %d file attachment(s) "
+        "(%d failed, %d missing file); %d entries total, %d already present",
+        result.added,
+        result.failed,
+        result.attachments,
+        result.attachments_failed,
+        result.attachments_missing,
+        result.entries,
+        result.present + result.skipped_state + result.skipped_doi,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# CLI / watcher
+# ---------------------------------------------------------------------------
+def read_bib(path: Path) -> str:
+    with path.open(encoding="utf-8-sig", errors="replace") as fh:
+        return fh.read()
+
+
+def file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="zotero-watcher",
+        description="Watch a BibTeX/BibLaTeX file and import new entries into Zotero "
+        "(via the Zotero 10+ local API).",
+    )
+    p.add_argument(
+        "file",
+        nargs="?",
+        default=os.environ.get(ENV_BIB, "").strip() or None,
+        help=f"BibTeX file to watch (default: ${ENV_BIB})",
+    )
+    p.add_argument("-f", "--file", dest="file_opt", default=None, help=argparse.SUPPRESS)
+    p.add_argument(
+        "--base-url",
+        default=os.environ.get(ENV_BASE_URL, "").strip() or DEFAULT_BASE_URL,
+        help=f"Zotero local API URL (default: ${ENV_BASE_URL} or {DEFAULT_BASE_URL})",
+    )
+    p.add_argument(
+        "--collection",
+        default=os.environ.get(ENV_COLLECTION, "").strip() or None,
+        help="Zotero collection name to put new items in (created if missing) "
+        f"(default: ${ENV_COLLECTION})",
+    )
+    p.add_argument(
+        "--attachments-root",
+        default=os.environ.get(ENV_ATTACHMENTS_ROOT, "").strip() or None,
+        help="base directory used to resolve relative paths in `file` fields "
+        f"(default: ${ENV_ATTACHMENTS_ROOT})",
+    )
+    p.add_argument(
+        "--no-attachments",
+        action="store_true",
+        help="do not create linked-file attachments from `file` fields",
+    )
+    p.add_argument(
+        "--state-file",
+        default=os.environ.get(ENV_STATE_FILE, "").strip() or None,
+        help=f"state file (default: ${ENV_STATE_FILE} or {default_state_path()})",
+    )
+    p.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="poll interval in seconds when watching (default: 1.0)",
+    )
+    p.add_argument(
+        "--retry-interval",
+        type=float,
+        default=60.0,
+        help="how often to retry when Zotero is unreachable/disabled (default: 60s)",
+    )
+    p.add_argument(
+        "--once",
+        action="store_true",
+        help="parse and sync once, then exit (instead of watching)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="parse and show what would be imported; do not write to Zotero",
+    )
+    p.add_argument(
+        "--dump-json",
+        action="store_true",
+        help="with --dry-run, print the planned Zotero item JSON to stdout",
+    )
+    p.add_argument("-v", "--verbose", action="store_true", help="verbose/debug logging")
+    args = p.parse_args(argv)
+    if args.file_opt:
+        args.file = args.file_opt
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    if not args.file:
+        log.error("no bibliography file given (pass FILE or set %s)", ENV_BIB)
+        return 2
+    bib_path = Path(args.file).expanduser()
+    state_path = Path(args.state_file).expanduser() if args.state_file else default_state_path()
+    state = State(state_path)
+    client = ZoteroClient(state, base_url=args.base_url)
+    state.set("bib_file", str(bib_path.resolve()))
+
+    def do_sync(text: str) -> SyncResult:
+        return sync_bib(
+            text,
+            client,
+            state,
+            collection=args.collection,
+            dry_run=args.dry_run,
+            dump_json=args.dump_json,
+            attachments_root=args.attachments_root,
+            link_files=not args.no_attachments,
+        )
+
+    if args.once:
+        if not bib_path.exists():
+            log.error("bibliography file not found: %s", bib_path)
+            return 1
+        try:
+            do_sync(read_bib(bib_path))
+        except AuthDenied as exc:
+            log.error("%s", exc)
+            return 1
+        except (ZoteroUnavailable, WriteError) as exc:
+            log.error("%s", exc)
+            return 1
+        return 0
+
+    log.info(
+        "watching %s (every %.1fs); Zotero at %s%s",
+        bib_path,
+        args.interval,
+        args.base_url,
+        f"; collection '{args.collection}'" if args.collection else "",
+    )
+    stop = False
+
+    def on_signal(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    last_sig: tuple[int, int] | None = None
+    last_hash: str | None = None
+    pending = False
+    next_retry = 0.0
+    last_error: str | None = None
+    missing_logged = False
+
+    while not stop:
+        if not bib_path.exists():
+            if not missing_logged:
+                log.warning("waiting for %s to appear...", bib_path)
+                missing_logged = True
+            time.sleep(args.interval)
+            continue
+        missing_logged = False
+        sig = file_signature(bib_path)
+        changed = sig is not None and sig != last_sig
+        retry_due = pending and time.monotonic() >= next_retry
+        if changed or retry_due:
+            try:
+                raw = bib_path.read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()
+                if changed and digest == last_hash and not retry_due:
+                    last_sig = sig
+                else:
+                    text = raw.decode("utf-8-sig", errors="replace")
+                    do_sync(text)
+                    last_sig = sig
+                    last_hash = digest
+                    pending = False
+                    last_error = None
+            except AuthDenied as exc:
+                msg = str(exc)
+                if msg != last_error:
+                    log.warning("%s — waiting for a file change to try again", msg)
+                    last_error = msg
+                last_sig = sig
+                last_hash = None
+                pending = False
+            except (ZoteroUnavailable, WriteError) as exc:
+                msg = str(exc)
+                if msg != last_error:
+                    log.warning("%s — will retry every %.0fs", msg, args.retry_interval)
+                    last_error = msg
+                last_sig = sig
+                pending = True
+                next_retry = time.monotonic() + args.retry_interval
+        try:
+            time.sleep(args.interval)
+        except KeyboardInterrupt:
+            break
+    log.info("stopping")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
