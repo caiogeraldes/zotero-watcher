@@ -31,6 +31,8 @@ variables (CLI wins over environment):
 | `ZOTERO_WATCHER_COLLECTION` | `--collection NAME` | collection to put new items in (created if missing) |
 | `ZOTERO_WATCHER_STATE_FILE` | `--state-file PATH` | state file (default `~/.local/state/zotero-watcher/state.json`) |
 | `ZOTERO_WATCHER_BASE_URL` | `--base-url URL` | Zotero local API URL (default `http://127.0.0.1:23119`) |
+| `ZOTERO_WATCHER_NOTIFY` | — | import notifications: `hypr` (Hyprland built-in `hyprctl notify`), `notify-send` (mako/dunst/libnotify), `auto` (hypr if in a Hyprland session, else notify-send), or unset/`0` |
+| `ZOTERO_WATCHER_NOTIFY_TIMEOUT_MS` | — | notification timeout in ms (default `5000`) |
 
 An `EnvironmentFile` (`KEY=VALUE` lines) is a convenient way to keep these settings
 outside the script, e.g. for a systemd unit.
@@ -113,6 +115,13 @@ ZOTERO_WATCHER_ATTACHMENTS_ROOT=~/docs \
   attached; missing paths (or relative paths with no root configured) are skipped
   and counted (warning at end of sync).  Attachment keys are stored in the state
   entry under `attachments`.
+- **Notifications**: when `ZOTERO_WATCHER_NOTIFY` is set, each sync that adds
+  entries sends a desktop notification ("Zotero: imported N new entries: …").
+  `hypr` uses Hyprland's built-in `hyprctl notify` (needs `HYPRLAND_INSTANCE_SIGNATURE`
+  in the environment); `notify-send` uses the desktop notification daemon (mako,
+  dunst, …); `auto` picks `hypr` when running inside Hyprland and `notify-send`
+  otherwise. Failed imports send an error notification. Disabled unless the
+  variable is set; notification errors are ignored.
 - **Writing**: up to 50 items per `POST /api/users/0/items` batch with the required
   `Zotero-Server-ID`, `Zotero-Write-Token` (32 hex chars) and `Zotero-API-Key`
   headers. Handles `401` (re-authorize, e.g. consumed single-use key), `412`/`428`
@@ -160,10 +169,11 @@ python3 test_zotero_watcher.py
 ZOTERO_WATCHER_TEST_BIB=/path/to/biblio.bib python3 test_zotero_watcher.py
 ```
 
-16 tests: parsing/mapping (including optional real-bibliography validation against
+17 tests: parsing/mapping (including optional real-bibliography validation against
 the embedded Zotero schema), dedupe by state/citationKey/DOI, single-use vs
 remembered keys, stale-key re-authorization, citationKey→extra fallback, collection
 creation, Local API disabled, auth denied, dry-run, `file`→linked-file attachments
 + `keywords`→tags, missing/disabled attachments, `file` field parsing,
-environment/CLI configuration precedence, and a watch-mode subprocess test.  Uses a
-local mock Zotero server; no network or real Zotero needed.
+environment/CLI configuration precedence, Hyprland notification on import, and a
+watch-mode subprocess test.  Uses a local mock Zotero server; no network or real
+Zotero needed.

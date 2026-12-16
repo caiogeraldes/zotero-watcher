@@ -582,6 +582,49 @@ class TestSync(unittest.TestCase):
         self.assertEqual(zw.parse_file_field("just/a/path.pdf"), [("", "just/a/path.pdf", "")])
         self.assertEqual(zw.parse_file_field(""), [])
 
+    def test_notification_on_import(self):
+        from unittest import mock
+
+        st = MockState()
+        bib = "@book{n1, title = {Notify Me}, author = {A, B}}\n"
+        saved = {k: os.environ.get(k) for k in ("ZOTERO_WATCHER_NOTIFY", "HYPRLAND_INSTANCE_SIGNATURE")}
+        try:
+            with MockServer(st) as srv:
+                state = zw.State(self.state_path)
+                client = zw.ZoteroClient(state, base_url=srv.base_url)
+                calls = []
+                os.environ["ZOTERO_WATCHER_NOTIFY"] = "hypr"
+                os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "test"
+                with (
+                    mock.patch.object(zw.shutil, "which", return_value="/bin/hyprctl"),
+                    mock.patch.object(
+                        zw.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)
+                    ),
+                ):
+                    res = zw.sync_bib(bib, client, state)
+                self.assertEqual(res.added, 1)
+                self.assertEqual(len(calls), 1)
+                cmd = calls[0]
+                self.assertEqual(cmd[:3], ["hyprctl", "notify", "5"])
+                self.assertEqual(cmd[3], "5000")
+                self.assertEqual(cmd[4], "rgb(89b482)")
+                self.assertIn("imported 1 new entry", cmd[5])
+                self.assertIn("Notify Me", cmd[5])
+                # disabled by default: no extra calls
+                calls.clear()
+                with mock.patch.object(
+                    zw.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)
+                ):
+                    os.environ.pop("ZOTERO_WATCHER_NOTIFY", None)
+                    zw.send_notification("should", "not", "info")
+                self.assertEqual(calls, [])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_watch_mode(self):
         st = MockState()
         bib_path = self.tmpdir / "watch.bib"
