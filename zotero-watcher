@@ -21,6 +21,7 @@ Only the Python standard library is used.
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import hashlib
 import json
 import logging
@@ -48,9 +49,15 @@ ENV_STATE_FILE = "ZOTERO_WATCHER_STATE_FILE"
 ENV_BASE_URL = "ZOTERO_WATCHER_BASE_URL"
 ENV_NOTIFY = "ZOTERO_WATCHER_NOTIFY"
 ENV_NOTIFY_TIMEOUT_MS = "ZOTERO_WATCHER_NOTIFY_TIMEOUT_MS"
+ENV_NO_REMOVE = "ZOTERO_WATCHER_NO_REMOVE"
+ENV_ALLOW_MASS_DELETE = "ZOTERO_WATCHER_ALLOW_MASS_DELETE"
 STATE_VERSION = 1
 
 log = logging.getLogger("zotero-watcher")
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 # Notification backends: `hypr` uses Hyprland's built-in `hyprctl notify`,
 # `notify-send` uses the desktop notification daemon (mako, dunst, ...).
@@ -1792,21 +1799,143 @@ class ZoteroClient:
                     failed[ck] = "no result returned by Zotero for attachment"
         return created, failed
 
+    def update_items(
+        self, updates: list[tuple[str, int | None, dict[str, Any]]]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Update existing items in batches.  updates: (itemKey, version, changes)."""
+        successful_keys: dict[str, str] = {}
+        failed: dict[str, str] = {}
+        for start in range(0, len(updates), 50):
+            chunk = updates[start : start + 50]
+            payload: list[dict[str, Any]] = []
+            for key, version, changes in chunk:
+                obj: dict[str, Any] = {"key": key}
+                if version is not None:
+                    obj["version"] = version
+                obj.update(changes)
+                payload.append(obj)
+            resp = self.post_objects("/api/users/0/items", payload)
+            successful = resp.get("successful") or resp.get("success") or {}
+            unchanged = resp.get("unchanged") or {}
+            failed_map = resp.get("failed") or {}
+            for i, (key, _version, _changes) in enumerate(chunk):
+                si = str(i)
+                if si in successful:
+                    successful_keys[key] = key
+                elif si in unchanged:
+                    successful_keys[key] = key
+                elif si in failed_map:
+                    err = failed_map[si]
+                    code = err.get("code") if isinstance(err, dict) else None
+                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    failed[key] = f"HTTP {code}: {msg}" if code else msg
+                else:
+                    failed[key] = "no result returned by Zotero for item"
+        return successful_keys, failed
 
-# ---------------------------------------------------------------------------
-# Library deduplication index
-# ---------------------------------------------------------------------------
-def library_index(items: Iterable[dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
-    """Return (citationKey -> itemKey, lower(DOI) -> itemKey) from Zotero items."""
+    def _get_item_version(self, item_key: str) -> int | None:
+        sid = self.ensure_server_id()
+        st, _hdrs, body = self._http(
+            "GET", f"/api/users/0/items/{item_key}", headers={"Zotero-Server-ID": sid}, timeout=15.0
+        )
+        if st == 404:
+            return None
+        if st == 200:
+            data = self._json(body)
+            if isinstance(data, dict):
+                raw = data.get("version", (data.get("data") or {}).get("version"))
+                try:
+                    return int(raw) if raw is not None else None
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    def delete_item(self, item_key: str, version: int | None) -> bool:
+        """Permanently delete a Zotero item.  Returns True if gone (or already missing)."""
+        last_err = ""
+        for _ in range(5):
+            sid = self.ensure_server_id()
+            key = self.ensure_api_key()
+            headers = {"Zotero-API-Key": key, "Zotero-Server-ID": sid}
+            if version is not None:
+                headers["If-Unmodified-Since-Version"] = str(version)
+            st, hdrs, body = self._http(
+                "DELETE", f"/api/users/0/items/{item_key}", headers=headers, timeout=60.0
+            )
+            if st in (200, 204):
+                if not self.remember:
+                    self.api_key = None
+                return True
+            if st == 404:
+                if not self.remember:
+                    self.api_key = None
+                return True
+            if st == 401:
+                log.info("Zotero rejected the write key (401); re-authorizing")
+                self.invalidate_key()
+                continue
+            if st == 403:
+                raise AuthDenied(f"Zotero denied the delete: {self._err_msg(body)}")
+            if st in (412, 428):
+                new_version = self._get_item_version(item_key)
+                if new_version is None:
+                    return True
+                version = new_version
+                continue
+            if st == 429:
+                time.sleep(self._retry_after(hdrs, 5))
+                continue
+            if st == 409:
+                raise WriteError("Zotero library is locked (409)")
+            last_err = f"HTTP {st}: {self._err_msg(body)}"
+            raise WriteError(f"Zotero delete of {item_key} failed: {last_err}")
+        raise WriteError(f"Zotero delete of {item_key} failed after retries: {last_err}")
+
+
+@dataclass
+class LibraryItem:
+    key: str
+    version: int | None
+    data: dict[str, Any]
+
+
+@dataclass
+class LibraryIndex:
+    by_key: dict[str, LibraryItem]
+    citekeys: dict[str, str]
+    dois: dict[str, str]
+    attachments_by_parent: dict[str, list[LibraryItem]]
+
+
+def index_library(items: Iterable[dict[str, Any]]) -> LibraryIndex:
+    """Index Zotero items by item key, citation key, DOI and parent attachments."""
+    by_key: dict[str, LibraryItem] = {}
     citekeys: dict[str, str] = {}
     dois: dict[str, str] = {}
+    attachments_by_parent: dict[str, list[LibraryItem]] = defaultdict(list)
     for it in items:
-        d = it.get("data", it) if isinstance(it, dict) else {}
+        if not isinstance(it, dict):
+            continue
+        d = it.get("data") if isinstance(it.get("data"), dict) else it
         if not isinstance(d, dict):
             continue
-        if d.get("itemType") in ("attachment", "note", "annotation"):
-            continue
         ikey = d.get("key") or it.get("key") or ""
+        raw_version = it.get("version", d.get("version"))
+        try:
+            version = int(raw_version) if raw_version is not None else None
+        except (TypeError, ValueError):
+            version = None
+        li = LibraryItem(ikey, version, d)
+        if ikey:
+            by_key[ikey] = li
+        itype = d.get("itemType")
+        if itype == "attachment":
+            parent = d.get("parentItem")
+            if parent:
+                attachments_by_parent[parent].append(li)
+            continue
+        if itype in ("note", "annotation"):
+            continue
         ck = (d.get("citationKey") or "").strip()
         if ck:
             citekeys.setdefault(ck, ikey)
@@ -1819,7 +1948,105 @@ def library_index(items: Iterable[dict[str, Any]]) -> tuple[dict[str, str], dict
         doi = normalize_doi(d.get("DOI") or "")
         if doi:
             dois.setdefault(doi.lower(), ikey)
-    return citekeys, dois
+    return LibraryIndex(by_key, citekeys, dois, attachments_by_parent)
+
+
+def library_index(items: Iterable[dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (citationKey -> itemKey, lower(DOI) -> itemKey) from Zotero items."""
+    idx = index_library(items)
+    return idx.citekeys, idx.dois
+
+
+def desired_snapshot(item: dict[str, Any]) -> dict[str, Any]:
+    """The bib-derived item payload we remember per entry (JSON round-trip copy)."""
+    return json.loads(json.dumps({k: v for k, v in item.items() if k != "collections"}))
+
+
+def attachment_specs(atts: list[dict[str, Any]]) -> list[dict[str, str]]:
+    return [
+        {
+            "title": a.get("title", ""),
+            "path": a.get("path", ""),
+            "contentType": a.get("contentType", ""),
+        }
+        for a in atts
+    ]
+
+
+def _norm_creators(creators: Any) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+    for c in creators or []:
+        if not isinstance(c, dict):
+            continue
+        ct = c.get("creatorType", "")
+        if "name" in c and not c.get("firstName") and not c.get("lastName"):
+            out.append((ct, "name", str(c.get("name", ""))))
+        else:
+            out.append((ct, str(c.get("firstName", "")), str(c.get("lastName", ""))))
+    return out
+
+
+def _norm_tags(tags: Any) -> list[str]:
+    return sorted(str(t.get("tag", "")) for t in (tags or []) if isinstance(t, dict))
+
+
+def build_item_update(
+    old_snapshot: dict[str, Any],
+    new_snapshot: dict[str, Any],
+    current_data: dict[str, Any],
+    allowed_fields: set[str],
+    collection_key: str | None = None,
+    current_collections: list[str] | None = None,
+) -> dict[str, Any]:
+    """Three-way merge of a bib edit onto an existing Zotero item.
+
+    Only fields whose bib value actually changed are updated (or cleared if the
+    field disappeared from the entry); manual Zotero edits in fields the .bib
+    didn't change are preserved.
+    """
+    changes: dict[str, Any] = {}
+    old = old_snapshot or {}
+    cur = current_data or {}
+
+    for k, v in new_snapshot.items():
+        if k == "collections":
+            continue
+        if old.get(k) == v:
+            continue
+        if k == "itemType":
+            if cur.get("itemType") != v:
+                changes["itemType"] = v
+            continue
+        if k == "tags":
+            if _norm_tags(cur.get("tags")) != _norm_tags(v):
+                changes["tags"] = v
+        elif k == "creators":
+            if _norm_creators(cur.get("creators")) != _norm_creators(v):
+                changes["creators"] = v
+        else:
+            if cur.get(k) != v:
+                changes[k] = v
+
+    for k, oldv in old.items():
+        if k in new_snapshot or k in ("collections", "itemType"):
+            continue
+        if k == "tags":
+            if cur.get("tags") and _norm_tags(cur.get("tags")) == _norm_tags(oldv):
+                changes["tags"] = []
+        elif k == "creators":
+            if cur.get("creators") and _norm_creators(cur.get("creators")) == _norm_creators(oldv):
+                changes["creators"] = []
+        else:
+            if cur.get(k) == oldv and cur.get(k) not in (None, ""):
+                changes[k] = ""
+
+    if collection_key:
+        colls = list(
+            current_collections if current_collections is not None else (cur.get("collections") or [])
+        )
+        if collection_key not in colls:
+            changes["collections"] = colls + [collection_key]
+    return changes
 
 
 # ---------------------------------------------------------------------------
@@ -1836,6 +2063,10 @@ class SyncResult:
     attachments: int = 0
     attachments_failed: int = 0
     attachments_missing: int = 0
+    updated: int = 0
+    update_failed: int = 0
+    removed: int = 0
+    remove_failed: int = 0
 
 
 def sync_bib(
@@ -1847,20 +2078,24 @@ def sync_bib(
     dump_json: bool = False,
     attachments_root: str | Path | None = None,
     link_files: bool = True,
+    remove_missing: bool = True,
+    allow_mass_delete: bool = False,
 ) -> SyncResult:
     pairs, warnings = items_from_bib(text)
     for w in warnings:
         log.debug("bib warning: %s", w)
     result = SyncResult(entries=len(pairs))
-    if warnings and not pairs:
-        raise WriteError("could not parse any entries from the bibliography file")
 
-    existing_keys: dict[str, str] = {}
-    existing_dois: dict[str, str] = {}
+    if not pairs:
+        # Never wipe Zotero because of an empty/truncated/parse-broken file.
+        log.warning("no entries parsed from the bibliography; skipping sync")
+        return result
+
+    existing: LibraryIndex | None = None
     if client is not None:
         try:
             items = client.list_items()
-            existing_keys, existing_dois = library_index(items)
+            existing = index_library(items)
         except LocalApiDisabled:
             raise
         except ZoteroUnavailable as exc:
@@ -1870,37 +2105,265 @@ def sync_bib(
             client = None
 
     imported: dict[str, Any] = state.data.setdefault("imported", {})
+    bib_keys = {e.key for e, _ in pairs}
+
+    # ---- entries whose key disappeared from the .bib ---------------------
+    managed_keys = [
+        ck
+        for ck, rec in imported.items()
+        if isinstance(rec, dict) and rec.get("source") == "added"
+    ]
+    pending_delete = [ck for ck in managed_keys if ck not in bib_keys]
+    if pending_delete:
+        blocked_reason: str | None = None
+        if not remove_missing:
+            blocked_reason = "deletion disabled (--no-remove)"
+        elif not allow_mass_delete and len(pending_delete) > max(
+            10, int(0.1 * max(len(managed_keys), 1))
+        ):
+            blocked_reason = (
+                f"{len(pending_delete)} missing entries exceeds safety limit "
+                f"(max 10 or 10% of {len(managed_keys)}; use --allow-mass-delete "
+                "to override)"
+            )
+        if blocked_reason:
+            log.warning(
+                "not removing %d entries missing from the .bib: %s",
+                len(pending_delete),
+                blocked_reason,
+            )
+            pending_delete = []
+
+    deleted_item_keys: set[str] = set()
+    removed_keys: list[str] = []
+    if pending_delete:
+        if dry_run:
+            log.info("dry run: would remove %d entries: %s", len(pending_delete), ", ".join(pending_delete[:10]))
+        elif client is not None:
+            for ck in pending_delete:
+                rec = imported[ck]
+                ikey = rec.get("itemKey")
+                ok = True
+                # Remove watcher-created child attachments first, then the item.
+                for akey in rec.get("attachments", []) or []:
+                    li = existing.by_key.get(akey) if existing else None
+                    if li is None:
+                        continue
+                    try:
+                        client.delete_item(akey, li.version)
+                    except (AuthDenied, WriteError) as exc:
+                        log.error("failed to delete attachment %s for %s: %s", akey, ck, exc)
+                        ok = False
+                        break
+                if ok and ikey:
+                    li = existing.by_key.get(ikey) if existing else None
+                    if li is not None:
+                        try:
+                            ok = client.delete_item(ikey, li.version)
+                        except (AuthDenied, WriteError) as exc:
+                            log.error(
+                                "failed to delete Zotero item for %s (%s): %s", ck, ikey, exc
+                            )
+                            ok = False
+                if ok:
+                    if ikey:
+                        deleted_item_keys.add(ikey)
+                    del imported[ck]
+                    result.removed += 1
+                    removed_keys.append(ck)
+                    log.info("removed Zotero item for deleted entry %s (%s)", ck, ikey or "?")
+                else:
+                    result.remove_failed += 1
+            if result.removed or result.remove_failed:
+                state.save()
+
+    # ---- collection (resolved once; needed for updates and additions) ----
+    collection_key: str | None = None
+    if collection and client is not None and not dry_run:
+        collection_key = client.get_or_create_collection(collection)
+
+    # ---- existing managed entries: update if the .bib entry changed ------
     to_add: list[tuple[BibEntry, dict[str, Any]]] = []
+    updated_keys: list[str] = []
     state_changed = False
     for entry, item in pairs:
         ck = entry.key
-        if ck in imported:
+        rec = imported.get(ck)
+        if isinstance(rec, dict) and rec.get("source") == "added":
+            ikey = rec.get("itemKey")
+            cur = existing.by_key.get(ikey) if (existing and ikey) else None
+            atts, missing = resolve_attachments(entry, attachments_root) if link_files else ([], 0)
+            specs = attachment_specs(atts)
+            new_snap = desired_snapshot(item)
+            old_snap = rec.get("snapshot")
+            if old_snap is None:
+                # Older state records have no snapshot yet: record current .bib
+                # state as baseline without touching Zotero.
+                rec["snapshot"] = new_snap
+                rec["attachment_specs"] = specs
+                state_changed = True
+                result.skipped_state += 1
+                continue
+            item_changed = old_snap != new_snap
+            att_changed = link_files and rec.get("attachment_specs") != specs
+            if not item_changed and not att_changed:
+                result.skipped_state += 1
+                continue
+            if dry_run:
+                if item_changed:
+                    result.updated += 1
+                    log.info("dry run: would update %s", ck)
+                if att_changed:
+                    log.info("dry run: would change attachments for %s", ck)
+                continue
+            assert client is not None and existing is not None
+            if cur is None or not ikey:
+                log.warning(
+                    "%s: Zotero item %s no longer exists; skipping update "
+                    "(remove the key from the state file to re-import)",
+                    ck,
+                    ikey,
+                )
+                rec["snapshot"] = new_snap
+                rec["attachment_specs"] = specs
+                state_changed = True
+                result.update_failed += 1
+                continue
+            if item_changed:
+                allowed_fields, _ = SCHEMA.get(new_snap.get("itemType", ""), (set(), set()))
+                cur_colls = list(cur.data.get("collections") or [])
+                changes = build_item_update(
+                    old_snap,
+                    new_snap,
+                    cur.data,
+                    allowed_fields,
+                    collection_key=collection_key,
+                    current_collections=cur_colls,
+                )
+                if changes:
+                    succ, failed = client.update_items([(ikey, cur.version, changes)])
+                    if ikey in succ:
+                        result.updated += 1
+                        updated_keys.append(ck)
+                        rec["snapshot"] = new_snap
+                        rec["attachment_specs"] = specs if not att_changed else rec.get("attachment_specs")
+                        state_changed = True
+                        log.info("updated %s (%s): %s", ck, ikey, ", ".join(sorted(changes)))
+                    else:
+                        msg = failed.get(ikey, "unknown error")
+                        log.error("failed to update %s (%s): %s", ck, ikey, msg)
+                        result.update_failed += 1
+                else:
+                    rec["snapshot"] = new_snap
+                    state_changed = True
+            if att_changed:
+                old_att_keys = list(rec.get("attachments", []) or [])
+                att_ok = True
+                for akey in old_att_keys:
+                    li = existing.by_key.get(akey)
+                    if li is not None:
+                        try:
+                            client.delete_item(akey, li.version)
+                        except (AuthDenied, WriteError) as exc:
+                            log.error("failed to remove old attachment %s for %s: %s", akey, ck, exc)
+                            att_ok = False
+                new_atts = [(ck, ikey, a) for a in atts]
+                new_att_keys: list[str] = []
+                att_failed_any = False
+                if new_atts:
+                    att_created, att_failed = client.create_attachments(new_atts)
+                    new_att_keys = att_created.get(ck, [])
+                    result.attachments += len(new_att_keys)
+                    for ack, msg in att_failed.items():
+                        log.error("failed to link file attachment for %s: %s", ack, msg)
+                        att_failed_any = True
+                    result.attachments_failed += len(att_failed)
+                result.attachments_missing += missing
+                rec["attachments"] = new_att_keys
+                if att_ok and not att_failed_any:
+                    rec["attachment_specs"] = specs
+                state_changed = True
+            continue
+        if isinstance(rec, dict):
+            # pre-existing Zotero item matched by citation key/DOI: leave alone
             result.skipped_state += 1
             continue
-        if ck in existing_keys:
-            imported[ck] = {"itemKey": existing_keys[ck], "source": "present"}
+
+        # ---- new entry: dedupe against the library ------------------------
+        ikey_present = existing.citekeys.get(ck) if existing else None
+        if ikey_present and ikey_present not in deleted_item_keys:
+            imported[ck] = {"itemKey": ikey_present, "source": "present"}
             state_changed = True
             result.present += 1
             continue
         doi = normalize_doi(entry.fields.get("doi", "")).lower()
-        if doi and doi in existing_dois:
-            imported[ck] = {"itemKey": existing_dois[doi], "source": "doi"}
-            state_changed = True
-            result.skipped_doi += 1
-            continue
+        if doi and existing and doi in existing.dois:
+            ikey_doi = existing.dois[doi]
+            if ikey_doi not in deleted_item_keys:
+                imported[ck] = {"itemKey": ikey_doi, "source": "doi"}
+                state_changed = True
+                result.skipped_doi += 1
+                continue
         to_add.append((entry, item))
 
     if state_changed and not dry_run:
         state.save()
 
     if not to_add:
-        log.info(
-            "up to date: %d entries (%d in state, %d already in Zotero, %d matching by DOI)",
-            result.entries,
-            result.skipped_state,
-            result.present,
-            result.skipped_doi,
-        )
+        if (
+            result.updated
+            or result.removed
+            or result.update_failed
+            or result.remove_failed
+        ):
+            log.info(
+                "sync complete: %d entries, %d updated, %d removed, %d updated failed, "
+                "%d removed failed, %d in state, %d in Zotero, %d by DOI",
+                result.entries,
+                result.updated,
+                result.removed,
+                result.update_failed,
+                result.remove_failed,
+                result.skipped_state,
+                result.present,
+                result.skipped_doi,
+            )
+            if not dry_run:
+                event_parts: list[str] = []
+                body_parts: list[str] = []
+                if updated_keys:
+                    event_parts.append(
+                        f"updated {len(updated_keys)} "
+                        f"{'entry' if len(updated_keys) == 1 else 'entries'}"
+                    )
+                    body_parts.append(", ".join(updated_keys[:3]))
+                if result.removed:
+                    event_parts.append(
+                        f"removed {result.removed} "
+                        f"{'entry' if result.removed == 1 else 'entries'}"
+                    )
+                    if removed_keys:
+                        body_parts.append(", ".join(removed_keys[:3]))
+                if event_parts:
+                    send_notification(
+                        "Zotero: " + ", ".join(event_parts),
+                        "; ".join(p for p in body_parts if p),
+                        kind="ok",
+                    )
+                if result.update_failed or result.remove_failed:
+                    send_notification(
+                        f"Zotero: {result.update_failed + result.remove_failed} sync error(s)",
+                        ", ".join(updated_keys[:3]),
+                        kind="error",
+                    )
+        else:
+            log.info(
+                "up to date: %d entries (%d in state, %d already in Zotero, %d matching by DOI)",
+                result.entries,
+                result.skipped_state,
+                result.present,
+                result.skipped_doi,
+            )
         return result
 
     if dry_run:
@@ -1935,15 +2398,21 @@ def sync_bib(
         return result
 
     assert client is not None
-    if collection:
-        coll_key = client.get_or_create_collection(collection)
+    if collection_key:
         for _, item in to_add:
-            item["collections"] = [coll_key]
+            item["collections"] = [collection_key]
 
     log.info("importing %d new entries into Zotero...", len(to_add))
     created, failed = client.create_items([(e.key, it) for e, it in to_add])
+    by_key_to_add = {e.key: (e, it) for e, it in to_add}
     for ck, ikey in created.items():
-        imported[ck] = {"itemKey": ikey, "source": "added"}
+        entry, item = by_key_to_add[ck]
+        imported[ck] = {
+            "itemKey": ikey,
+            "source": "added",
+            "snapshot": desired_snapshot(item),
+            "attachment_specs": [],
+        }
     for ck, msg in failed.items():
         log.error("failed to import %s: %s", ck, msg)
     result.added = len(created)
@@ -1952,14 +2421,17 @@ def sync_bib(
     # Link `file` fields as child linked-file attachments on the newly created items.
     if link_files and created:
         attachment_pairs: list[tuple[str, str, dict[str, Any]]] = []
+        specs_by_ck: dict[str, list[dict[str, str]]] = {}
         for entry, _item in to_add:
             parent_key = created.get(entry.key)
             if not parent_key:
                 continue
             atts, missing = resolve_attachments(entry, attachments_root)
             result.attachments_missing += missing
+            specs_by_ck[entry.key] = attachment_specs(atts)
             for att in atts:
                 attachment_pairs.append((entry.key, parent_key, att))
+        att_failed: dict[str, str] = {}
         if attachment_pairs:
             log.info("linking %d file attachment(s) to Zotero items...", len(attachment_pairs))
             att_created, att_failed = client.create_attachments(attachment_pairs)
@@ -1970,6 +2442,10 @@ def sync_bib(
             for ck, msg in att_failed.items():
                 log.error("failed to link file attachment for %s: %s", ck, msg)
             result.attachments_failed = len(att_failed)
+        for ck, rec in imported.items():
+            if ck in created and isinstance(rec, dict) and rec.get("source") == "added":
+                if ck not in att_failed:
+                    rec["attachment_specs"] = specs_by_ck.get(ck, [])
         if result.attachments_missing:
             log.warning(
                 "%d file path(s) in the .bib did not resolve to an existing file; "
@@ -1977,39 +2453,70 @@ def sync_bib(
                 result.attachments_missing,
                 attachments_root or "(not configured)",
             )
+    elif not link_files and created:
+        for ck in created:
+            rec = imported.get(ck)
+            if isinstance(rec, dict):
+                rec["attachment_specs"] = []
 
     state.save()
 
-    # Notify on actual imports/failures (no-op unless ZOTERO_WATCHER_NOTIFY is set).
-    if created or failed:
+    # Notify on actual imports/updates/removals/failures (no-op unless
+    # ZOTERO_WATCHER_NOTIFY is set).
+    event_parts: list[str] = []
+    body_parts: list[str] = []
+    if created:
         titles = {e.key: (it.get("title") or e.key) for e, it in to_add}
-        if created:
-            labels = [titles.get(ck, ck) for ck in created]
-            summary = (
-                f"Zotero: imported {len(created)} new "
-                f"{'entry' if len(created) == 1 else 'entries'}"
-            )
-            body = "; ".join(labels[:3])
-            if len(labels) > 3:
-                body += f" (+{len(labels) - 3} more)"
-            if result.attachments:
-                body += f" ({result.attachments} file{'s' if result.attachments != 1 else ''} linked)"
-            send_notification(summary, body, kind="ok")
-        if failed:
-            send_notification(
-                f"Zotero: {len(failed)} import(s) failed",
-                "; ".join(sorted(failed)[:3]),
-                kind="error",
-            )
+        labels = [titles.get(ck, ck) for ck in created]
+        event_parts.append(
+            f"imported {len(created)} new {'entry' if len(created) == 1 else 'entries'}"
+        )
+        body = "; ".join(labels[:3])
+        if len(labels) > 3:
+            body += f" (+{len(labels) - 3} more)"
+        if result.attachments:
+            body += f" ({result.attachments} file{'s' if result.attachments != 1 else ''} linked)"
+        body_parts.append(body)
+    if updated_keys:
+        event_parts.append(
+            f"updated {len(updated_keys)} {'entry' if len(updated_keys) == 1 else 'entries'}"
+        )
+        body_parts.append(", ".join(updated_keys[:3]))
+    if result.removed:
+        event_parts.append(
+            f"removed {result.removed} {'entry' if result.removed == 1 else 'entries'}"
+        )
+        if removed_keys:
+            body_parts.append(", ".join(removed_keys[:3]))
+    if event_parts:
+        send_notification(
+            "Zotero: " + ", ".join(event_parts),
+            "; ".join(p for p in body_parts if p),
+            kind="ok",
+        )
+    if failed:
+        send_notification(
+            f"Zotero: {len(failed)} import(s) failed",
+            "; ".join(sorted(failed)[:3]),
+            kind="error",
+        )
+    if result.update_failed or result.remove_failed:
+        send_notification(
+            f"Zotero: {result.update_failed + result.remove_failed} sync error(s)",
+            ", ".join(updated_keys[:3]),
+            kind="error",
+        )
 
     log.info(
         "imported %d entries (%d failed), linked %d file attachment(s) "
-        "(%d failed, %d missing file); %d entries total, %d already present",
+        "(%d failed, %d missing file); updated %d, removed %d; %d entries total, %d already present",
         result.added,
         result.failed,
         result.attachments,
         result.attachments_failed,
         result.attachments_missing,
+        result.updated,
+        result.removed,
         result.entries,
         result.present + result.skipped_state + result.skipped_doi,
     )
@@ -2066,6 +2573,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-attachments",
         action="store_true",
         help="do not create linked-file attachments from `file` fields",
+    )
+    p.add_argument(
+        "--no-remove",
+        action="store_true",
+        default=_env_flag(ENV_NO_REMOVE),
+        help="do not delete Zotero items when their entry disappears from the .bib "
+        f"(default: ${ENV_NO_REMOVE} off)",
+    )
+    p.add_argument(
+        "--allow-mass-delete",
+        action="store_true",
+        default=_env_flag(ENV_ALLOW_MASS_DELETE),
+        help="allow removing more than 10 entries or 10 percent of managed entries in "
+        "one sync without safety refusal (default: "
+        f"${ENV_ALLOW_MASS_DELETE} off)",
     )
     p.add_argument(
         "--state-file",
@@ -2132,6 +2654,8 @@ def main(argv: list[str] | None = None) -> int:
             dump_json=args.dump_json,
             attachments_root=args.attachments_root,
             link_files=not args.no_attachments,
+            remove_missing=not args.no_remove,
+            allow_mass_delete=args.allow_mass_delete,
         )
 
     if args.once:

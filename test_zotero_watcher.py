@@ -117,9 +117,58 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(412, {"message": "server id mismatch"})
                 return
             if path.endswith("items"):
-                self._send(200, [{"key": it["key"], "version": 1, "data": it} for it in st.items])
+                self._send(
+                    200,
+                    [
+                        {"key": it["key"], "version": it.get("version", 1), "data": it}
+                        for it in st.items
+                    ],
+                )
             else:
                 self._send(200, [{"key": c["key"], "version": 1, "data": c} for c in st.collections])
+            return
+        if path.startswith("/api/users/0/items/"):
+            if not st.local_enabled:
+                self._send(403, {"message": "Local API disabled"})
+                return
+            key = path.rsplit("/", 1)[-1]
+            item = next((it for it in st.items if it.get("key") == key), None)
+            if item is None:
+                self._send(404, {"message": "not found"})
+            else:
+                self._send(
+                    200, {"key": key, "version": item.get("version", 1), "data": item}
+                )
+            return
+        self._send(404, {"message": "not found"})
+
+    def do_DELETE(self):  # noqa: N802
+        st = self.state
+        path = self._path()
+        st.requests.append(("DELETE", path))
+        if path.startswith("/api/users/0/items/"):
+            key = path.rsplit("/", 1)[-1]
+            if not self._check_sid() or not self._check_key():
+                return
+            item = next((it for it in st.items if it.get("key") == key), None)
+            if item is None:
+                self._send(404, {"message": "not found"})
+                return
+            version = self.headers.get("If-Unmodified-Since-Version")
+            if version is None:
+                self._send(428, {"message": "If-Unmodified-Since-Version not provided"})
+                return
+            try:
+                v = int(version)
+            except ValueError:
+                self._send(400, {"message": "Invalid If-Unmodified-Since-Version value"})
+                return
+            if int(item.get("version", 1)) > v:
+                self._send(412, {"message": "Item has been modified since specified version"})
+                return
+            with st.lock:
+                st.items.remove(item)
+            self._send(204, None)
             return
         self._send(404, {"message": "not found"})
 
@@ -158,6 +207,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             successful = {}
             failed = {}
             for i, item in enumerate(body):
+                if item.get("key"):
+                    key = item["key"]
+                    existing = next((it for it in st.items if it.get("key") == key), None)
+                    if existing is None:
+                        failed[str(i)] = {"key": key, "code": 404, "message": "Item does not exist"}
+                        continue
+                    version = item.get("version")
+                    if version is not None and int(version) != int(existing.get("version", 1)):
+                        failed[str(i)] = {
+                            "key": key,
+                            "code": 412,
+                            "message": "Item version mismatch",
+                        }
+                        continue
+                    with st.lock:
+                        merged = dict(existing)
+                        merged.update({k: v for k, v in item.items() if k != "key"})
+                        merged["key"] = key
+                        merged["version"] = int(existing.get("version", 1)) + 1
+                        idx = st.items.index(existing)
+                        st.items[idx] = merged
+                    successful[str(i)] = {"key": key, "version": merged["version"]}
+                    continue
                 ck = item.get("citationKey")
                 if ck and (ck in st.reject_citekeys or any(ord(c) > 127 for c in str(ck))):
                     failed[str(i)] = {"key": "", "code": 400, "message": "Invalid citation key"}
@@ -167,6 +239,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     ikey = f"ITEM{st.next_item:05d}"
                     d = dict(item)
                     d["key"] = ikey
+                    d["version"] = 1
                     st.items.append(d)
                 successful[str(i)] = {"key": ikey, "version": 1}
             self._send(200, {"successful": successful, "unchanged": {}, "failed": failed})
@@ -624,6 +697,146 @@ class TestSync(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_update_entry_on_bib_change(self):
+        st = MockState()
+        root = self.tmpdir / "docs"
+        root.mkdir()
+        (root / "a.pdf").write_bytes(b"%PDF")
+        (root / "b.pdf").write_bytes(b"%PDF")
+        bib1 = """
+@article{chg1,
+  title = {Old Title},
+  author = {Doe, Jane},
+  journal = {Journal A},
+  year = {2020},
+  volume = {1},
+  publisher = {Publisher X},
+  keywords = {alpha, beta},
+  file = {a.pdf},
+}
+"""
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib1, client, state, attachments_root=root)
+            self.assertEqual(res.added, 1)
+            self.assertEqual(res.attachments, 1)
+            item_key = json.loads(self.state_path.read_text())["imported"]["chg1"]["itemKey"]
+            self.assertEqual(len([x for x in st.items if x["itemType"] == "attachment"]), 1)
+            bib2 = """
+@article{chg1,
+  title = {New Title},
+  author = {Doe, Jane},
+  journal = {Journal A},
+  year = {2020},
+  volume = {2},
+  file = {b.pdf},
+}
+"""
+            res2 = zw.sync_bib(bib2, client, state, attachments_root=root)
+            self.assertEqual(res2.added, 0)
+            self.assertEqual(res2.updated, 1)
+            self.assertEqual(res2.update_failed, 0)
+            item = next(x for x in st.items if x["key"] == item_key)
+            self.assertEqual(item["title"], "New Title")
+            self.assertEqual(item["volume"], "2")
+            self.assertEqual(item.get("publisher"), "")
+            self.assertEqual(item.get("tags"), [])
+            atts = [x for x in st.items if x["itemType"] == "attachment" and x.get("parentItem") == item_key]
+            self.assertEqual(len(atts), 1)
+            self.assertEqual(atts[0]["path"], str((root / "b.pdf").resolve()))
+            self.assertEqual(atts[0]["title"], "b.pdf")
+            saved = json.loads(self.state_path.read_text())
+            self.assertEqual(len(saved["imported"]["chg1"]["attachments"]), 1)
+            self.assertTrue(saved["imported"]["chg1"]["snapshot"])
+            # unchanged third sync does nothing
+            res3 = zw.sync_bib(bib2, client, state, attachments_root=root)
+            self.assertEqual(res3.updated, 0)
+            self.assertEqual(res3.attachments, 0)
+            self.assertEqual(res3.added, 0)
+
+    def test_remove_deleted_entry_and_no_remove(self):
+        st = MockState()
+        root = self.tmpdir / "docs"
+        root.mkdir()
+        (root / "k2.pdf").write_bytes(b"%PDF")
+        bib_both = """
+@book{k1, title = {Keep Me}, author = {A, B}}
+@book{k2, title = {Remove Me}, author = {C, D}, file = {k2.pdf}}
+"""
+        bib_only_k1 = "@book{k1, title = {Keep Me}, author = {A, B}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib_both, client, state, attachments_root=root)
+            self.assertEqual(res.added, 2)
+            self.assertEqual(len(st.items), 3)  # 2 items + 1 attachment
+            # removal disabled: nothing deleted
+            res_no = zw.sync_bib(bib_only_k1, client, state, remove_missing=False)
+            self.assertEqual(res_no.removed, 0)
+            self.assertEqual(len([x for x in st.items if x["itemType"] != "attachment"]), 2)
+            # removal enabled: k2 and its attachment deleted
+            res2 = zw.sync_bib(bib_only_k1, client, state)
+            self.assertEqual(res2.removed, 1)
+            self.assertEqual(res2.remove_failed, 0)
+            remaining = [x for x in st.items if x["itemType"] != "attachment"]
+            self.assertEqual([x.get("citationKey") for x in remaining], ["k1"])
+            self.assertEqual([x for x in st.items if x["itemType"] == "attachment"], [])
+            saved = json.loads(self.state_path.read_text())
+            self.assertIn("k1", saved["imported"])
+            self.assertNotIn("k2", saved["imported"])
+
+    def test_mass_delete_safety(self):
+        st = MockState()
+        entries = "".join(
+            f"@book{{m{i:02d}, title = {{Book {i}}}, author = {{A, B}}}}\n" for i in range(12)
+        )
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(entries, client, state)
+            self.assertEqual(res.added, 12)
+            one = "@book{m00, title = {Book 0}, author = {A, B}}\n"
+            res_blocked = zw.sync_bib(one, client, state)
+            self.assertEqual(res_blocked.removed, 0)
+            self.assertEqual(len(st.items), 12)
+            res_forced = zw.sync_bib(one, client, state, allow_mass_delete=True)
+            self.assertEqual(res_forced.removed, 11)
+            self.assertEqual(len(st.items), 1)
+
+    def test_rename_via_doi(self):
+        st = MockState()
+        bib_old = "@book{oldkey, title = {Old}, doi = {10.1234/ren}}\n"
+        bib_new = "@book{newkey, title = {New}, doi = {10.1234/ren}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib_old, client, state)
+            self.assertEqual(res.added, 1)
+            res2 = zw.sync_bib(bib_new, client, state)
+            self.assertEqual(res2.removed, 1)
+            self.assertEqual(res2.added, 1)
+            self.assertEqual(len(st.items), 1)
+            self.assertEqual(st.items[0]["citationKey"], "newkey")
+            self.assertEqual(st.items[0]["title"], "New")
+            saved = json.loads(self.state_path.read_text())
+            self.assertEqual(set(saved["imported"]), {"newkey"})
+
+    def test_empty_bib_does_not_delete(self):
+        st = MockState()
+        bib = "@book{e1, title = {Stay}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            self.assertEqual(zw.sync_bib(bib, client, state).added, 1)
+            res = zw.sync_bib("", client, state)
+            self.assertEqual(res.entries, 0)
+            self.assertEqual(res.removed, 0)
+            self.assertEqual(len(st.items), 1)
+            res2 = zw.sync_bib("% only a comment\n", client, state)
+            self.assertEqual(res2.removed, 0)
+            self.assertEqual(len(st.items), 1)
 
     def test_watch_mode(self):
         st = MockState()
