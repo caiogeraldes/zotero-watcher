@@ -2184,6 +2184,29 @@ def sync_bib(
     if collection and client is not None and not dry_run:
         collection_key = client.get_or_create_collection(collection)
 
+    def ensure_collection(ck: str, ikey: str | None, cur: LibraryItem | None) -> None:
+        """Ensure an existing item belongs to the configured collection."""
+        if not collection_key or not ikey or cur is None:
+            return
+        cur_colls = list(cur.data.get("collections") or [])
+        if collection_key in cur_colls:
+            return
+        if dry_run:
+            log.info("dry run: would add %s to collection", ck)
+            return
+        assert client is not None
+        succ, failed = client.update_items(
+            [(ikey, cur.version, {"collections": cur_colls + [collection_key]})]
+        )
+        if ikey in succ:
+            result.updated += 1
+            updated_keys.append(ck)
+            log.info("updated %s (%s): collections", ck, ikey)
+        else:
+            msg = failed.get(ikey, "unknown error")
+            log.error("failed to update %s (%s): %s", ck, ikey, msg)
+            result.update_failed += 1
+
     # ---- existing managed entries: update if the .bib entry changed ------
     to_add: list[tuple[BibEntry, dict[str, Any]]] = []
     updated_keys: list[str] = []
@@ -2324,9 +2347,28 @@ def sync_bib(
                     state_changed = True
                 continue
         if isinstance(rec, dict):
-            # pre-existing Zotero item matched by citation key/DOI: leave alone
-            result.skipped_state += 1
-            continue
+            # Pre-existing Zotero item matched by citation key/DOI: leave its
+            # content alone, but still forget stale/missing ids and make sure
+            # it belongs to the configured collection.
+            ikey = rec.get("itemKey")
+            cur = existing.by_key.get(ikey) if (existing and ikey) else None
+            if existing is not None and (not ikey or cur is None):
+                log.warning(
+                    "%s: Zotero item %s no longer exists; forgetting state",
+                    ck,
+                    ikey or "?",
+                )
+                imported.pop(ck, None)
+                state_changed = True
+                rec = None
+            else:
+                ensure_collection(ck, ikey, cur)
+                if rec is not None:
+                    result.skipped_state += 1
+                    continue
+            if rec is not None:
+                result.skipped_state += 1
+                continue
 
         # ---- new entry: dedupe against the library ------------------------
         ikey_present = existing.citekeys.get(ck) if existing else None
@@ -2334,6 +2376,8 @@ def sync_bib(
             imported[ck] = {"itemKey": ikey_present, "source": "present"}
             state_changed = True
             result.present += 1
+            cur = existing.by_key.get(ikey_present) if existing else None
+            ensure_collection(ck, ikey_present, cur)
             continue
         doi = normalize_doi(entry.fields.get("doi", "")).lower()
         if doi and existing and doi in existing.dois:
@@ -2342,6 +2386,8 @@ def sync_bib(
                 imported[ck] = {"itemKey": ikey_doi, "source": "doi"}
                 state_changed = True
                 result.skipped_doi += 1
+                cur = existing.by_key.get(ikey_doi) if existing else None
+                ensure_collection(ck, ikey_doi, cur)
                 continue
         to_add.append((entry, item))
 

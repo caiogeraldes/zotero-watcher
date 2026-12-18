@@ -498,6 +498,22 @@ class TestSync(unittest.TestCase):
             self.assertEqual(len(st.collections), 1)
             self.assertEqual(st.items[1]["collections"], [st.collections[0]["key"]])
 
+    def test_present_item_is_added_to_collection(self):
+        st = MockState()
+        st.items = [
+            {"key": "OLD1", "itemType": "book", "citationKey": "p1", "title": "Existing"}
+        ]
+        bib = "@book{p1, title = {Existing}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state, collection="Nova")
+            self.assertEqual(res.present, 1)
+            self.assertEqual(res.updated, 1)
+            self.assertEqual(len(st.collections), 1)
+            item = next(x for x in st.items if x["key"] == "OLD1")
+            self.assertIn(st.collections[0]["key"], item.get("collections", []))
+
     def test_recreates_item_deleted_from_zotero(self):
         st = MockState()
         bib = "@book{gone1, title = {Gone}, author = {A, B}}\n"
