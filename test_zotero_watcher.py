@@ -498,6 +498,50 @@ class TestSync(unittest.TestCase):
             self.assertEqual(len(st.collections), 1)
             self.assertEqual(st.items[1]["collections"], [st.collections[0]["key"]])
 
+    def test_recreates_item_deleted_from_zotero(self):
+        st = MockState()
+        bib = "@book{gone1, title = {Gone}, author = {A, B}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state)
+            self.assertEqual(res.added, 1)
+            old_key = state.data["imported"]["gone1"]["itemKey"]
+
+            # Emulate the item being deleted/trashed in Zotero.
+            st.items = [it for it in st.items if it["key"] != old_key]
+            res2 = zw.sync_bib(bib, client, state)
+            self.assertEqual(res2.added, 1)
+            self.assertEqual(res2.update_failed, 0)
+            new_key = state.data["imported"]["gone1"]["itemKey"]
+            self.assertNotEqual(new_key, old_key)
+            self.assertEqual(len(st.items), 1)
+            self.assertEqual(st.items[0]["key"], new_key)
+
+    def test_recreates_missing_collection_membership_on_unchanged_entries(self):
+        st = MockState()
+        bib = "@book{coll1, title = {Coll}, author = {A, B}}\n"
+        with MockServer(st) as srv:
+            state = zw.State(self.state_path)
+            client = zw.ZoteroClient(state, base_url=srv.base_url)
+            res = zw.sync_bib(bib, client, state, collection="Nova")
+            self.assertEqual(res.added, 1)
+            old_coll = st.collections[0]["key"]
+            item_key = state.data["imported"]["coll1"]["itemKey"]
+
+            # Emulate deleting the Zotero collection: the active collection
+            # list is empty, but the item still references the old (deleted) key.
+            st.collections = []
+            res2 = zw.sync_bib(bib, client, state, collection="Nova")
+            self.assertEqual(res2.added, 0)
+            self.assertEqual(res2.updated, 1)
+            self.assertEqual(res2.update_failed, 0)
+            self.assertEqual(len(st.collections), 1)
+            new_coll = st.collections[0]["key"]
+            self.assertNotEqual(new_coll, old_coll)
+            item = next(x for x in st.items if x["key"] == item_key)
+            self.assertIn(new_coll, item.get("collections", []))
+
     def test_citationkey_fallback_and_extra_dedupe(self):
         st = MockState()
         bib = "@book{Acu\xf1a2009, title = {Texto}, author = {Acu\xf1a, Ana}}\n"

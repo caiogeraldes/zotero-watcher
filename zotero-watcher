@@ -1919,6 +1919,8 @@ def index_library(items: Iterable[dict[str, Any]]) -> LibraryIndex:
         d = it.get("data") if isinstance(it.get("data"), dict) else it
         if not isinstance(d, dict):
             continue
+        if d.get("deleted"):
+            continue
         ikey = d.get("key") or it.get("key") or ""
         raw_version = it.get("version", d.get("version"))
         try:
@@ -2192,13 +2194,48 @@ def sync_bib(
         if isinstance(rec, dict) and rec.get("source") == "added":
             ikey = rec.get("itemKey")
             cur = existing.by_key.get(ikey) if (existing and ikey) else None
+            if existing is not None and (not ikey or cur is None):
+                # The item was deleted/trashed in Zotero (or the library was
+                # restored from scratch): forget the stale state record and
+                # fall through to re-import it like a new entry.
+                log.warning(
+                    "%s: Zotero item %s no longer exists; re-importing",
+                    ck,
+                    ikey or "?",
+                )
+                imported.pop(ck, None)
+                rec = None
+                state_changed = True
+
+        if isinstance(rec, dict) and rec.get("source") == "added":
+            assert existing is not None
+            ikey = rec.get("itemKey")
+            cur = existing.by_key.get(ikey) if ikey else None
             atts, missing = resolve_attachments(entry, attachments_root) if link_files else ([], 0)
             specs = attachment_specs(atts)
             new_snap = desired_snapshot(item)
             old_snap = rec.get("snapshot")
+            cur_colls = list(cur.data.get("collections") or []) if cur is not None else []
+            needs_collection = bool(collection_key) and cur is not None and collection_key not in cur_colls
             if old_snap is None:
                 # Older state records have no snapshot yet: record current .bib
-                # state as baseline without touching Zotero.
+                # state as baseline without touching Zotero, but still repair a
+                # missing collection membership.
+                if needs_collection and not dry_run:
+                    assert client is not None and ikey is not None
+                    succ, failed = client.update_items(
+                        [(ikey, cur.version, {"collections": cur_colls + [collection_key]})]
+                    )
+                    if ikey in succ:
+                        result.updated += 1
+                        updated_keys.append(ck)
+                        log.info("updated %s (%s): collections", ck, ikey)
+                    else:
+                        msg = failed.get(ikey, "unknown error")
+                        log.error("failed to update %s (%s): %s", ck, ikey, msg)
+                        result.update_failed += 1
+                elif needs_collection and dry_run:
+                    log.info("dry run: would add %s to collection", ck)
                 rec["snapshot"] = new_snap
                 rec["attachment_specs"] = specs
                 state_changed = True
@@ -2206,84 +2243,86 @@ def sync_bib(
                 continue
             item_changed = old_snap != new_snap
             att_changed = link_files and rec.get("attachment_specs") != specs
-            if not item_changed and not att_changed:
+            if not item_changed and not att_changed and not needs_collection:
                 result.skipped_state += 1
                 continue
             if dry_run:
                 if item_changed:
                     result.updated += 1
                     log.info("dry run: would update %s", ck)
+                if needs_collection:
+                    log.info("dry run: would add %s to collection", ck)
                 if att_changed:
                     log.info("dry run: would change attachments for %s", ck)
                 continue
-            assert client is not None and existing is not None
+            assert client is not None
             if cur is None or not ikey:
-                log.warning(
-                    "%s: Zotero item %s no longer exists; skipping update "
-                    "(remove the key from the state file to re-import)",
-                    ck,
-                    ikey,
-                )
-                rec["snapshot"] = new_snap
-                rec["attachment_specs"] = specs
+                # Defensive: should have been handled above when existing != None.
+                log.warning("%s: Zotero item %s no longer exists; skipping", ck, ikey or "?")
+                imported.pop(ck, None)
                 state_changed = True
-                result.update_failed += 1
-                continue
-            if item_changed:
-                allowed_fields, _ = SCHEMA.get(new_snap.get("itemType", ""), (set(), set()))
-                cur_colls = list(cur.data.get("collections") or [])
-                changes = build_item_update(
-                    old_snap,
-                    new_snap,
-                    cur.data,
-                    allowed_fields,
-                    collection_key=collection_key,
-                    current_collections=cur_colls,
-                )
+                rec = None
+            else:
+                changes: dict[str, Any] = {}
+                if item_changed:
+                    allowed_fields, _ = SCHEMA.get(new_snap.get("itemType", ""), (set(), set()))
+                    changes = build_item_update(
+                        old_snap,
+                        new_snap,
+                        cur.data,
+                        allowed_fields,
+                        collection_key=collection_key,
+                        current_collections=cur_colls,
+                    )
+                elif needs_collection:
+                    changes["collections"] = cur_colls + [collection_key]
                 if changes:
                     succ, failed = client.update_items([(ikey, cur.version, changes)])
                     if ikey in succ:
                         result.updated += 1
                         updated_keys.append(ck)
-                        rec["snapshot"] = new_snap
-                        rec["attachment_specs"] = specs if not att_changed else rec.get("attachment_specs")
-                        state_changed = True
+                        if item_changed:
+                            rec["snapshot"] = new_snap
+                            rec["attachment_specs"] = (
+                                specs if not att_changed else rec.get("attachment_specs")
+                            )
+                            state_changed = True
                         log.info("updated %s (%s): %s", ck, ikey, ", ".join(sorted(changes)))
                     else:
                         msg = failed.get(ikey, "unknown error")
                         log.error("failed to update %s (%s): %s", ck, ikey, msg)
                         result.update_failed += 1
-                else:
+                elif item_changed:
                     rec["snapshot"] = new_snap
                     state_changed = True
-            if att_changed:
-                old_att_keys = list(rec.get("attachments", []) or [])
-                att_ok = True
-                for akey in old_att_keys:
-                    li = existing.by_key.get(akey)
-                    if li is not None:
-                        try:
-                            client.delete_item(akey, li.version)
-                        except (AuthDenied, WriteError) as exc:
-                            log.error("failed to remove old attachment %s for %s: %s", akey, ck, exc)
-                            att_ok = False
-                new_atts = [(ck, ikey, a) for a in atts]
-                new_att_keys: list[str] = []
-                att_failed_any = False
-                if new_atts:
-                    att_created, att_failed = client.create_attachments(new_atts)
-                    new_att_keys = att_created.get(ck, [])
-                    result.attachments += len(new_att_keys)
-                    for ack, msg in att_failed.items():
-                        log.error("failed to link file attachment for %s: %s", ack, msg)
-                        att_failed_any = True
-                    result.attachments_failed += len(att_failed)
-                result.attachments_missing += missing
-                rec["attachments"] = new_att_keys
-                if att_ok and not att_failed_any:
-                    rec["attachment_specs"] = specs
-                state_changed = True
-            continue
+                if att_changed:
+                    old_att_keys = list(rec.get("attachments", []) or [])
+                    att_ok = True
+                    for akey in old_att_keys:
+                        li = existing.by_key.get(akey)
+                        if li is not None:
+                            try:
+                                client.delete_item(akey, li.version)
+                            except (AuthDenied, WriteError) as exc:
+                                log.error("failed to remove old attachment %s for %s: %s", akey, ck, exc)
+                                att_ok = False
+                    new_atts = [(ck, ikey, a) for a in atts]
+                    new_att_keys: list[str] = []
+                    att_failed_any = False
+                    if new_atts:
+                        att_created, att_failed = client.create_attachments(new_atts)
+                        new_att_keys = att_created.get(ck, [])
+                        result.attachments += len(new_att_keys)
+                        for ack, msg in att_failed.items():
+                            log.error("failed to link file attachment for %s: %s", ack, msg)
+                            att_failed_any = True
+                        result.attachments_failed += len(att_failed)
+                    result.attachments_missing += missing
+                    rec["attachments"] = new_att_keys
+                    if att_ok and not att_failed_any:
+                        rec["attachment_specs"] = specs
+                    state_changed = True
+                continue
         if isinstance(rec, dict):
             # pre-existing Zotero item matched by citation key/DOI: leave alone
             result.skipped_state += 1
